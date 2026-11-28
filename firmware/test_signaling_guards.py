@@ -29,7 +29,8 @@ signaling = (root / "main/signaling.c").read_text()
 client_auth = (root / "main/client_auth.c").read_text()
 
 def check_mdns_startup_source(source: str) -> None:
-    body = source[:source.index("#endif", source.index("esp_err_t signaling_init(void)"))]
+    init_start = source.index("esp_err_t signaling_init(void)")
+    body = source[init_start:source.index("#endif", init_start)]
     discovery_failure = body.index("if (mdns_err != ESP_OK)")
     deadline_task = body.index('xTaskCreate(deadline_task, "signal_deadline"')
     identity_failure = body.index("if (err != ESP_OK) {")
