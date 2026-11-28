@@ -1837,7 +1837,10 @@ fn service_at_ipv4(address: std::net::Ipv4Addr, fingerprint: &[u8; 32]) -> disco
         hostname: discovery::endpoint_hostname(fingerprint),
         port: 443,
         ipv4: Some(address),
-        properties: std::collections::BTreeMap::new(),
+        properties: std::collections::BTreeMap::from([(
+            "source".into(),
+            discovery::DIRECT_IPV4_SOURCE.into(),
+        )]),
     }
 }
 
@@ -1861,31 +1864,45 @@ fn target_service(
     manual_address: Option<std::net::Ipv4Addr>,
 ) -> Result<discovery::Service, String> {
     if let Some(address) = manual_address {
-        if let Some(mut service) = discovery::discover_target(&target.endpoint_fingerprint)? {
-            service.ipv4 = Some(address);
-            println!(
-                "Using manual IPv4 {address} with verified DNS-SD capabilities and pinned certificate name {}.",
-                discovery::endpoint_hostname(&target.endpoint_fingerprint)
-            );
-            return Ok(service);
-        }
         println!(
             "Using manual IPv4 {address} with pinned certificate name {}.",
             discovery::endpoint_hostname(&target.endpoint_fingerprint)
         );
         return Ok(service_at_ipv4(address, &target.endpoint_fingerprint));
     }
-    if let Some(service) = discovery::discover_target(&target.endpoint_fingerprint)? {
-        return Ok(service);
+    target_service_after_discovery(
+        target,
+        discovery::discover_target(&target.endpoint_fingerprint),
+    )
+}
+
+#[cfg(windows)]
+fn target_service_after_discovery(
+    target: &targets::Target,
+    discovered: Result<Option<discovery::Service>, String>,
+) -> Result<discovery::Service, String> {
+    match discovered {
+        Ok(Some(service)) => Ok(service),
+        Ok(None) => target.last_ipv4.map_or_else(
+            || {
+                Err(format!(
+                    "no DNS-SD service matches saved target identity {}; pass an IPv4 address for manual-IP fallback",
+                    hex(&target.endpoint_fingerprint)
+                ))
+            },
+            |address| {
+                println!("DNS-SD found no match; using saved last-known IPv4 {address}.");
+                Ok(service_at_ipv4(address, &target.endpoint_fingerprint))
+            },
+        ),
+        Err(error) => target.last_ipv4.map_or_else(
+            || Err(format!("{error}; pass an IPv4 address for manual-IP fallback")),
+            |address| {
+                println!("DNS-SD unavailable ({error}); using saved last-known IPv4 {address}.");
+                Ok(service_at_ipv4(address, &target.endpoint_fingerprint))
+            },
+        ),
     }
-    if let Some(address) = target.last_ipv4 {
-        println!("DNS-SD found no match; using saved last-known IPv4 {address}.");
-        return Ok(service_at_ipv4(address, &target.endpoint_fingerprint));
-    }
-    Err(format!(
-        "no DNS-SD service matches saved target identity {}; pass an IPv4 address for manual-IP fallback",
-        hex(&target.endpoint_fingerprint)
-    ))
 }
 
 #[cfg(windows)]
@@ -2000,7 +2017,7 @@ fn run_target_command(args: &[String]) -> Result<(), String> {
             })
             .transpose()?;
         let service = target_service(&target, manual_address)?;
-        let heartbeat_mode = discovery::compatibility_mode(&service)?;
+        let heartbeat_ack_supported = discovery::heartbeat_ack_hint(&service)?;
         println!(
             "Opening authenticated foreground session for `{}`. Input remains local; physical-input capture is off.",
             target.name
@@ -2011,7 +2028,7 @@ fn run_target_command(args: &[String]) -> Result<(), String> {
             status,
             credential,
             manual_address.is_none(),
-            heartbeat_mode == discovery::HeartbeatMode::Acknowledged,
+            heartbeat_ack_supported,
         )
         .map_err(|error| error.to_string())?;
         if let std::net::SocketAddr::V4(address) = address {
@@ -2411,7 +2428,7 @@ fn run() -> Result<(), String> {
                 ));
             }
         };
-        let heartbeat_mode = discovery::compatibility_mode(&service)?;
+        let heartbeat_ack_supported = discovery::heartbeat_ack_hint(&service)?;
         let hid_mode = match scenario {
             "hid-bench" => "scripted HID",
             "hid-sustain" => "sustained HID",
@@ -2443,7 +2460,7 @@ fn run() -> Result<(), String> {
             credential,
             takeover_peer,
             scenario,
-            heartbeat_mode == discovery::HeartbeatMode::Acknowledged,
+            heartbeat_ack_supported,
         )
         .map_err(|error| error.to_string())?;
         if let std::net::SocketAddr::V4(address) = address {
@@ -2816,6 +2833,54 @@ mod tests {
         assert!(!is_com_port_name("COMPUTER"));
         assert!(!is_com_port_name("COM1X"));
         assert!(!is_com_port_name("com1"));
+    }
+
+    #[cfg(windows)]
+    fn saved_target(last_ipv4: Option<std::net::Ipv4Addr>) -> targets::Target {
+        targets::Target::new("board".into(), [1; 32], [2; 32], [3; 32], last_ipv4).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_ip_selection_does_not_need_discovery() {
+        let target = saved_target(None);
+        let address = std::net::Ipv4Addr::new(192, 168, 50, 42);
+        let service = service_at_ipv4(address, &target.endpoint_fingerprint);
+        assert_eq!(service.ipv4, Some(address));
+        assert_eq!(
+            service.hostname,
+            discovery::endpoint_hostname(&target.endpoint_fingerprint)
+        );
+        assert_eq!(
+            discovery::heartbeat_ack_capability(&service),
+            Ok(None),
+            "direct IP capability must be negotiated after authentication"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_ip_fallback_handles_no_match_errors_and_ambiguity() {
+        let address = std::net::Ipv4Addr::new(192, 168, 50, 42);
+        let target = saved_target(Some(address));
+        for discovered in [
+            Ok(None),
+            Err("DNS-SD browse failed: unavailable".into()),
+            Err("multiple DNS-SD services claim this saved target identity".into()),
+        ] {
+            let service = target_service_after_discovery(&target, discovered).unwrap();
+            assert_eq!(service.ipv4, Some(address));
+            assert_eq!(
+                service.hostname,
+                discovery::endpoint_hostname(&target.endpoint_fingerprint)
+            );
+        }
+        let error = target_service_after_discovery(
+            &saved_target(None),
+            Err("DNS-SD browse failed: unavailable".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("pass an IPv4 address"));
     }
 
     fn bytes(contents: &str) -> Vec<u8> {

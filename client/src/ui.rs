@@ -719,8 +719,8 @@ fn start_tray_session(state: &mut UiState, selection: targets::Target) {
             return;
         }
     };
-    let heartbeat_mode = match discovery::compatibility_mode(&service) {
-        Ok(mode) => mode,
+    let heartbeat_ack_supported = match discovery::heartbeat_ack_hint(&service) {
+        Ok(supported) => supported,
         Err(error) => {
             tray_notice(&state.tray, "Firmware upgrade required", &error);
             set_tray_state(state, TrayState::Unavailable);
@@ -748,7 +748,7 @@ fn start_tray_session(state: &mut UiState, selection: targets::Target) {
                 credential,
                 worker_control,
                 true,
-                heartbeat_mode == discovery::HeartbeatMode::Acknowledged,
+                heartbeat_ack_supported,
                 move |event| {
                     let _ = event_sender.send(TrayMessage::Event(event));
                 },

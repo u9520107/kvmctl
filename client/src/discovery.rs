@@ -32,6 +32,7 @@ pub enum HeartbeatMode {
 }
 
 const SUPPORTED_PROTOCOL_VERSION: u64 = 1;
+pub const DIRECT_IPV4_SOURCE: &str = "direct-ip";
 
 pub fn compatibility_mode(service: &Service) -> Result<HeartbeatMode, String> {
     let protocol_version = service
@@ -65,6 +66,21 @@ pub fn compatibility_mode(service: &Service) -> Result<HeartbeatMode, String> {
             HeartbeatMode::Legacy
         },
     )
+}
+
+pub fn heartbeat_ack_capability(service: &Service) -> Result<Option<bool>, String> {
+    let mode = compatibility_mode(service)?;
+    if service.properties.contains_key("hb") {
+        return Ok(Some(mode == HeartbeatMode::Acknowledged));
+    }
+    if service.properties.get("source").map(String::as_str) == Some(DIRECT_IPV4_SOURCE) {
+        return Ok(None);
+    }
+    Ok(Some(false))
+}
+
+pub fn heartbeat_ack_hint(service: &Service) -> Result<bool, String> {
+    Ok(heartbeat_ack_capability(service)?.unwrap_or(true))
 }
 
 fn firmware_label(service: &Service) -> String {
@@ -423,12 +439,14 @@ mod tests {
         };
         assert!(matches_endpoint(&service, &fingerprint));
         assert_eq!(compatibility_mode(&service), Ok(HeartbeatMode::Legacy));
+        assert_eq!(heartbeat_ack_capability(&service), Ok(Some(false)));
         let mut capable = service.clone();
         capable.properties.insert("hb".into(), "1".into());
         assert_eq!(
             compatibility_mode(&capable),
             Ok(HeartbeatMode::Acknowledged)
         );
+        assert_eq!(heartbeat_ack_capability(&capable), Ok(Some(true)));
         let mut incompatible = service.clone();
         incompatible.properties.insert("v".into(), "2".into());
         incompatible.properties.insert("fw".into(), "2.0.0".into());
@@ -453,5 +471,21 @@ mod tests {
             ipv4_from_dns_api_value(u32::from_ne_bytes([192, 168, 50, 42])),
             Ipv4Addr::new(192, 168, 50, 42)
         );
+    }
+
+    #[test]
+    fn direct_ipv4_without_txt_capability_is_negotiated_after_authentication() {
+        let service = Service {
+            instance: "direct IPv4 192.168.50.42".into(),
+            hostname: "kvmctl-test.local".into(),
+            port: 443,
+            ipv4: Some(Ipv4Addr::new(192, 168, 50, 42)),
+            properties: BTreeMap::from([(
+                String::from("source"),
+                String::from(DIRECT_IPV4_SOURCE),
+            )]),
+        };
+        assert_eq!(heartbeat_ack_capability(&service), Ok(None));
+        assert!(heartbeat_ack_hint(&service).unwrap());
     }
 }

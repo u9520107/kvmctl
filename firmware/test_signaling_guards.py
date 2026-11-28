@@ -6,6 +6,7 @@ Hardware checks still cover socket expiry, actual DTLS, and heap recovery.
 import argparse
 import ctypes
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,12 +27,29 @@ root = Path(__file__).resolve().parent
 transport = (root / "main/transport.c").read_text()
 signaling = (root / "main/signaling.c").read_text()
 client_auth = (root / "main/client_auth.c").read_text()
+
+def check_mdns_startup_source(source: str) -> None:
+    body = source[:source.index("#endif", source.index("esp_err_t signaling_init(void)"))]
+    discovery_failure = body.index("if (mdns_err != ESP_OK)")
+    deadline_task = body.index('xTaskCreate(deadline_task, "signal_deadline"')
+    identity_failure = body.index("if (err != ESP_OK) {")
+    assert "mdns_err = mdns_init()" in body
+    assert "mdns_err = mdns_hostname_set(mdns_hostname)" in body
+    assert "mdns_err = mdns_service_add" in body
+    assert 'ESP_LOGE(TAG, "DNS-SD advertisement unavailable: %s", esp_err_to_name(mdns_err));' in body
+    mdns_setup = body[body.index("mdns_txt_item_t txt"):discovery_failure]
+    assert re.search(r"(?m)^\s*err\s*=", mdns_setup) is None
+    assert "cleanup_mdns();" in body[discovery_failure:deadline_task]
+    assert "return" not in body[discovery_failure:deadline_task]
+    assert "return err;" in body[identity_failure:discovery_failure]
+
+check_mdns_startup_source(signaling)
 guards = "\n".join(function(transport, name) for name in (
     "fail_session", "peer_disconnected", "on_state", "on_channel_close",
     "find_offer_slot", "transport_status",
     "find_slot", "transport_client_session_active", "transport_close_for_client",
     "transport_authorize_client", "transport_invalidate_client", "transport_invalidate_all_clients"
-)) + "\n" + function(signaling, "session_deadline_expired")
+)) + "\n" + function(signaling, "session_deadline_expired") + "\n" + function(signaling, "cleanup_mdns")
 guards += "\n" + "\n".join(function(client_auth, name) for name in (
     "client_auth_revoke", "client_auth_revoke_all"
 ))
@@ -95,6 +113,8 @@ static struct { unsigned int count; uint8_t spki[CLIENT_AUTH_MAX_CLIENTS][CLIENT
 static esp_err_t persist_error = ESP_FAIL;
 static unsigned int persist_calls, signaling_invalidations;
 typedef struct { unsigned int phase; uint64_t phase_deadline_us, message_deadline_us; } signaling_session_t;
+static bool s_mdns_started;
+static unsigned int mdns_free_calls;
 int memcmp(const void *a, const void *b, size_t len) {
     const uint8_t *left = a, *right = b;
     for (size_t i = 0; i < len; ++i) if (left[i] != right[i]) return left[i] - right[i];
@@ -119,6 +139,7 @@ static void xEventGroupSetBits(void *event, EventBits_t bits) { (void)event; (vo
 static bool client_auth_is_enrolled(const uint8_t *fingerprint) { (void)fingerprint; return enrolled; }
 static void signaling_invalidate_client(const uint8_t *fingerprint) { (void)fingerprint; ++signaling_invalidations; }
 static void signaling_invalidate_all_clients(void) { signaling_invalidate_client(NULL); }
+static void mdns_free(void) { ++mdns_free_calls; }
 static esp_err_t persist(void) { ++persist_calls; return persist_error; }
 static esp_err_t fingerprint_spki(const uint8_t *spki, uint8_t fingerprint[32]) {
     memset(fingerprint, 0, 32); fingerprint[0] = spki[0]; return ESP_OK;
@@ -205,6 +226,11 @@ int run_checks(void) {
     s.message_deadline_us = 10000;
     CHECK(!session_deadline_expired(&s, 9999));
     CHECK(session_deadline_expired(&s, 10000));
+    s_mdns_started = true;
+    cleanup_mdns();
+    CHECK(mdns_free_calls == 1 && !s_mdns_started);
+    cleanup_mdns();
+    CHECK(mdns_free_calls == 1 && !s_mdns_started);
     /* Inject a persistence failure into the production revoke paths. The
        runtime store must keep revoked clients blocked and report failure. */
     s_store.count = 2; s_store.spki[0][0] = 1; s_store.spki[1][0] = 2;
@@ -263,4 +289,4 @@ with tempfile.TemporaryDirectory(prefix="signaling-guards-", dir=build) as temp:
         ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(loaded._handle))
     if result:
         raise AssertionError(f"production guard regression failed at generated harness line {result}")
-print("PASS: transport admission, disconnect status, two-peer isolation, signaling deadlines, and revoke persistence retry")
+print("PASS: transport admission, disconnect status, two-peer isolation, signaling deadlines, mDNS cleanup/order, and revoke persistence retry")

@@ -92,6 +92,14 @@ static uint8_t s_seen_session_count;
 static uint8_t s_seen_session_next;
 static bool s_mdns_started;
 
+static void cleanup_mdns(void)
+{
+    if (s_mdns_started) {
+        mdns_free();
+        s_mdns_started = false;
+    }
+}
+
 static bool set_session_phase(signaling_session_t *s, session_phase_t phase, uint64_t timeout_us)
 {
     xSemaphoreTake(s_sessions_lock, portMAX_DELAY);
@@ -844,6 +852,7 @@ esp_err_t signaling_init(void)
     uint8_t endpoint_fingerprint[32], tls_spki_hash[32], identity_spki[DEVICE_IDENTITY_SPKI_MAX];
     size_t identity_spki_len = 0;
     char fingerprint_hex[65];
+    esp_err_t mdns_err = ESP_OK;
     err = device_identity_status(endpoint_fingerprint, tls_spki_hash, identity_spki, &identity_spki_len);
     if (err == ESP_OK) {
         static const char hex[] = "0123456789abcdef";
@@ -858,7 +867,7 @@ esp_err_t signaling_init(void)
         static const char local_suffix[] = ".local";
         if (mdns_hostname_len <= sizeof(local_suffix) - 1 ||
             strcmp(hostname + mdns_hostname_len - (sizeof(local_suffix) - 1), local_suffix) != 0) {
-            err = ESP_ERR_INVALID_ARG;
+            mdns_err = ESP_ERR_INVALID_ARG;
         } else {
             mdns_hostname_len -= sizeof(local_suffix) - 1;
             memcpy(mdns_hostname, hostname, mdns_hostname_len);
@@ -873,13 +882,13 @@ esp_err_t signaling_init(void)
             {.key = "live", .value = "1"},
             {.key = "fw", .value = esp_app_get_description()->version},
         };
-        if (err == ESP_OK) err = mdns_init();
-        if (err == ESP_OK) {
+        if (mdns_err == ESP_OK) mdns_err = mdns_init();
+        if (mdns_err == ESP_OK) {
             s_mdns_started = true;
-            err = mdns_hostname_set(mdns_hostname);
+            mdns_err = mdns_hostname_set(mdns_hostname);
         }
-        if (err == ESP_OK) err = mdns_service_add("KVMCTL", "_kvmctl", "_tcp", 443, txt,
-                                                  sizeof(txt) / sizeof(txt[0]));
+        if (mdns_err == ESP_OK) mdns_err = mdns_service_add("KVMCTL", "_kvmctl", "_tcp", 443, txt,
+                                                           sizeof(txt) / sizeof(txt[0]));
         mbedtls_platform_zeroize(service_fingerprint, sizeof(service_fingerprint));
         mbedtls_platform_zeroize(mdns_hostname, sizeof(mdns_hostname));
         mbedtls_platform_zeroize(fingerprint_hex, sizeof(fingerprint_hex));
@@ -888,16 +897,19 @@ esp_err_t signaling_init(void)
     mbedtls_platform_zeroize(tls_spki_hash, sizeof(tls_spki_hash));
     mbedtls_platform_zeroize(identity_spki, sizeof(identity_spki));
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "DNS-SD advertisement unavailable: %s", esp_err_to_name(err));
         httpd_ssl_stop(s_server);
         s_server = NULL;
-        if (s_mdns_started) { mdns_free(); s_mdns_started = false; }
+        cleanup_mdns();
         return err;
+    }
+    if (mdns_err != ESP_OK) {
+        ESP_LOGE(TAG, "DNS-SD advertisement unavailable: %s", esp_err_to_name(mdns_err));
+        cleanup_mdns();
     }
     if (xTaskCreate(deadline_task, "signal_deadline", 3072, NULL, 4, NULL) != pdPASS) {
         httpd_ssl_stop(s_server);
         s_server = NULL;
-        if (s_mdns_started) { mdns_free(); s_mdns_started = false; }
+        cleanup_mdns();
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "Pinned WSS signaling on %s:443/v1/ws with _kvmctl._tcp discovery; sockets=%d burst=%d refill_ms=%lld",

@@ -1232,14 +1232,14 @@ pub(crate) fn run_foreground_session(
     credential: crate::credentials::ClientCredential,
     rediscover: bool,
 ) -> Result<SocketAddr> {
-    let heartbeat_mode =
-        crate::discovery::compatibility_mode(&service).map_err(anyhow::Error::msg)?;
+    let heartbeat_ack_supported =
+        crate::discovery::heartbeat_ack_hint(&service).map_err(anyhow::Error::msg)?;
     run_foreground_session_with_heartbeat_ack(
         service,
         status,
         credential,
         rediscover,
-        heartbeat_mode == crate::discovery::HeartbeatMode::Acknowledged,
+        heartbeat_ack_supported,
     )
 }
 
@@ -1779,15 +1779,15 @@ pub(crate) fn run_session<F>(
 where
     F: FnMut(SessionEvent),
 {
-    let heartbeat_mode =
-        crate::discovery::compatibility_mode(&initial_service).map_err(anyhow::Error::msg)?;
+    let heartbeat_ack_supported =
+        crate::discovery::heartbeat_ack_hint(&initial_service).map_err(anyhow::Error::msg)?;
     run_session_with_heartbeat_ack(
         initial_service,
         status,
         credential,
         control,
         rediscover,
-        heartbeat_mode == crate::discovery::HeartbeatMode::Acknowledged,
+        heartbeat_ack_supported,
         on_event,
     )
 }
@@ -1806,16 +1806,20 @@ where
 {
     let advertised_mode =
         crate::discovery::compatibility_mode(&initial_service).map_err(anyhow::Error::msg)?;
+    let heartbeat_capability =
+        crate::discovery::heartbeat_ack_capability(&initial_service).map_err(anyhow::Error::msg)?;
     ensure!(
-        advertised_mode
-            == if heartbeat_ack_supported {
-                crate::discovery::HeartbeatMode::Acknowledged
-            } else {
-                crate::discovery::HeartbeatMode::Legacy
-            },
+        heartbeat_capability.is_none()
+            || advertised_mode
+                == if heartbeat_ack_supported {
+                    crate::discovery::HeartbeatMode::Acknowledged
+                } else {
+                    crate::discovery::HeartbeatMode::Legacy
+                },
         "service compatibility mode changed before session start"
     );
     let mut heartbeat_ack_supported = heartbeat_ack_supported;
+    let mut probing_heartbeat = heartbeat_capability.is_none() && heartbeat_ack_supported;
     install_certificate_log()?;
     log::info!("session connecting to {}", initial_service.hostname);
     let mut service = initial_service;
@@ -1896,6 +1900,17 @@ where
                 return Ok(last_address);
             }
             SessionExit::Unavailable(reason) if recovery_started.is_none() => {
+                let heartbeat_probe_rejected = reason.contains("endpoint HID error")
+                    || reason.contains("foreground control channel closed")
+                    || reason.contains("strict event decode failed");
+                if probing_heartbeat && heartbeat_probe_rejected {
+                    probing_heartbeat = false;
+                    heartbeat_ack_supported = false;
+                    log::info!(
+                        "authenticated endpoint did not accept heartbeat acknowledgements; using legacy heartbeat"
+                    );
+                    continue;
+                }
                 on_event(SessionEvent::Unavailable {
                     reason: reason.clone(),
                 });
@@ -1934,9 +1949,9 @@ where
             })
             && !control.is_cancelled()
         {
-            heartbeat_ack_supported = crate::discovery::compatibility_mode(&next)
-                .map_err(anyhow::Error::msg)?
-                == crate::discovery::HeartbeatMode::Acknowledged;
+            heartbeat_ack_supported =
+                crate::discovery::heartbeat_ack_hint(&next).map_err(anyhow::Error::msg)?;
+            probing_heartbeat = false;
             service = next;
             last_address = address;
         }
@@ -5099,13 +5114,16 @@ pub(crate) fn run_signaling_test(
 ) -> Result<SocketAddr> {
     let advertised_mode =
         crate::discovery::compatibility_mode(service).map_err(anyhow::Error::msg)?;
+    let heartbeat_capability =
+        crate::discovery::heartbeat_ack_capability(service).map_err(anyhow::Error::msg)?;
     ensure!(
-        advertised_mode
-            == if heartbeat_ack_supported {
-                crate::discovery::HeartbeatMode::Acknowledged
-            } else {
-                crate::discovery::HeartbeatMode::Legacy
-            },
+        heartbeat_capability.is_none()
+            || advertised_mode
+                == if heartbeat_ack_supported {
+                    crate::discovery::HeartbeatMode::Acknowledged
+                } else {
+                    crate::discovery::HeartbeatMode::Legacy
+                },
         "service compatibility mode changed before signaling test"
     );
     ensure!(
