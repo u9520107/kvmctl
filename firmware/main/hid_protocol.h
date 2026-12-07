@@ -49,6 +49,7 @@ typedef struct {
     char error_code[33];
     uint8_t request_id[16];
     bool accepted;
+    uint16_t keyboard_report_page; // Zero for a full keyboard state.
 } kvmctl_hid_event_t;
 
 bool kvmctl_hid_decode(const uint8_t *data, size_t length, bool motion_channel,

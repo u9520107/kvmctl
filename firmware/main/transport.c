@@ -937,6 +937,7 @@ static bool decode_mini_hid(const uint8_t *data, size_t size, bool motion_channe
     case 0x02:
         if (size != 8) return false;
         event->type = KVMCTL_HID_KEYBOARD_STATE;
+        event->keyboard_report_page = 7;
         event->modifier_mask = data[1];
         for (size_t i = 0; i < 6; ++i) if (data[2 + i]) {
             if (event->key_count == KVMCTL_HID_MAX_KEYS) return false;
@@ -944,6 +945,18 @@ static bool decode_mini_hid(const uint8_t *data, size_t size, bool motion_channe
             event->keys[event->key_count++][1] = data[2 + i];
         }
         break;
+    case 0x08: {
+        if (size != 3) return false;
+        event->type = KVMCTL_HID_KEYBOARD_STATE;
+        event->keyboard_report_page = 0x0c;
+        uint16_t usage = (uint16_t)data[1] | ((uint16_t)data[2] << 8);
+        if (usage != 0) {
+            event->keys[0][0] = 0x0c;
+            event->keys[0][1] = usage;
+            event->key_count = 1;
+        }
+        break;
+    }
     case 0x04:
         if (size != 3) return false;
         event->type = KVMCTL_HID_WHEEL;
@@ -1021,7 +1034,7 @@ static int on_data_impl(esp_peer_data_frame_t *frame, void *ctx)
         return 0;
     }
     if ((input_channel || motion_channel) && frame->type == ESP_PEER_DATA_CHANNEL_DATA &&
-        frame->size > 0 && frame->data[0] != 0x01 && (frame->data[0] == 0x02 || frame->data[0] == 0x04 || frame->data[0] == 0x06)) {
+        frame->size > 0 && frame->data[0] != 0x01 && (frame->data[0] == 0x02 || frame->data[0] == 0x04 || frame->data[0] == 0x06 || frame->data[0] == 0x08)) {
         kvmctl_hid_event_t event;
         if (!decode_mini_hid(frame->data, (size_t)frame->size, motion_channel, &event)) {
             atomic_fetch_add(&s_scripted_rejections, 1); fail_session(slot); return -1;
@@ -1099,6 +1112,7 @@ static bool is_mini_data_frame(const esp_peer_data_frame_t *frame,
     case 0x02:
     case 0x04:
     case 0x06:
+    case 0x08:
     case 0x09:
         return true;
     default:

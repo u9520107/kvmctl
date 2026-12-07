@@ -1521,6 +1521,16 @@ impl SessionControl {
         })
     }
 
+    fn input_consumer_active(&self) -> bool {
+        self.input.lock().unwrap().as_ref().is_some_and(|input| {
+            input
+                .keyboard
+                .reported_keys()
+                .iter()
+                .any(|(page, _)| *page == 0x0c)
+        })
+    }
+
     fn input_faulted(&self) -> bool {
         self.input
             .lock()
@@ -2818,7 +2828,7 @@ async fn run_mini_session_once<F: FnMut(SessionEvent)>(
             }
             if control.is_cancelled() {
                 if control.input_is_remote() {
-                    mini_send_neutral(&peer.hidrpc).await?;
+                    mini_send_neutral(&peer.hidrpc, control.input_consumer_active()).await?;
                 }
                 if control.input_set_local()? {
                     on_event(SessionEvent::InputLocalConfirmed);
@@ -2923,7 +2933,7 @@ async fn run_mini_session_once<F: FnMut(SessionEvent)>(
                             } if control.pending_takeover().is_none() => {
                                 mini_takeover_epoch = Some(response_epoch);
                                 if control.input_is_remote() {
-                                    mini_send_neutral(&peer.hidrpc).await?;
+                                    mini_send_neutral(&peer.hidrpc, control.input_consumer_active()).await?;
                                     if control.input_set_local()? {
                                         on_event(SessionEvent::InputLocalConfirmed);
                                     }
@@ -2979,7 +2989,7 @@ async fn run_mini_session_once<F: FnMut(SessionEvent)>(
     }.await;
 
     if control.input_is_remote() {
-        let _ = mini_send_neutral(&peer.hidrpc).await;
+        let _ = mini_send_neutral(&peer.hidrpc, control.input_consumer_active()).await;
     }
     if control.input_set_local().unwrap_or(false) {
         on_event(SessionEvent::InputLocalConfirmed);
@@ -3061,7 +3071,20 @@ async fn mini_send_event(
     Ok(())
 }
 
-async fn mini_send_neutral(channel: &Arc<dyn DataChannel>) -> Result<()> {
+async fn mini_send_consumer_event(
+    channel: &Arc<dyn DataChannel>,
+    event: &crate::hid_protocol::Event,
+) -> Result<()> {
+    let crate::hid_protocol::Event::KeyboardState { keys, .. } = event else {
+        unreachable!("consumer event must be keyboard state")
+    };
+    channel
+        .send(BytesMut::from(crate::mini_hid::consumer(keys).as_slice()))
+        .await?;
+    Ok(())
+}
+
+async fn mini_send_neutral(channel: &Arc<dyn DataChannel>, consumer_active: bool) -> Result<()> {
     mini_send_event(
         channel,
         &crate::hid_protocol::Event::KeyboardState {
@@ -3071,6 +3094,16 @@ async fn mini_send_neutral(channel: &Arc<dyn DataChannel>) -> Result<()> {
         0,
     )
     .await?;
+    if consumer_active {
+        mini_send_consumer_event(
+            channel,
+            &crate::hid_protocol::Event::KeyboardState {
+                modifiers: 0,
+                keys: Vec::new(),
+            },
+        )
+        .await?;
+    }
     mini_send_event(
         channel,
         &crate::hid_protocol::Event::MouseButtons { mask: 0 },
@@ -3145,7 +3178,7 @@ async fn process_mini_input_events<F: FnMut(SessionEvent)>(
     }
     if control.take_escape() {
         if control.input_is_remote() {
-            mini_send_neutral(hidrpc).await?;
+            mini_send_neutral(hidrpc, control.input_consumer_active()).await?;
             if control.input_set_local()? {
                 on_event(SessionEvent::InputLocalConfirmed);
             }
@@ -3192,6 +3225,7 @@ async fn process_mini_input_events<F: FnMut(SessionEvent)>(
                 input.motion.1 += dy;
             }
             event => {
+                let consumer_event = matches!(event, InputEvent::Key { page: 0x0c, .. });
                 let buttons_before = control.input_buttons();
                 if matches!(event, InputEvent::MouseButton { .. }) && input.motion != (0, 0) {
                     let (dx, dy) = take_motion_chunk(&mut input.motion);
@@ -3204,7 +3238,11 @@ async fn process_mini_input_events<F: FnMut(SessionEvent)>(
                     input.note_motion_sent();
                 }
                 if let Some(event) = control.input_update(event) {
-                    mini_send_event(hidrpc, &event, control.input_buttons()).await?;
+                    if consumer_event {
+                        mini_send_consumer_event(hidrpc, &event).await?;
+                    } else {
+                        mini_send_event(hidrpc, &event, control.input_buttons()).await?;
+                    }
                 }
             }
         }

@@ -14,6 +14,8 @@
 #define TRANSFER_TIMEOUT_MS 100
 #define CLEANUP_DEADLINE_MS 250
 #define CLEANUP_RETRIES 2
+#define HID_ITF_PROTOCOL_CONSUMER 3
+#define CONSUMER_USAGE_MAX 0x03ff
 
 typedef struct {
     uint8_t report_id;
@@ -24,6 +26,7 @@ typedef struct {
     int8_t y;
     int8_t wheel;
     int8_t pan;
+    uint16_t consumer;
 } bench_report_t;
 
 enum {
@@ -36,6 +39,7 @@ enum {
 static const uint8_t s_report_descriptor[] = {
     TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(HID_ITF_PROTOCOL_KEYBOARD)),
     TUD_HID_REPORT_DESC_MOUSE(HID_REPORT_ID(HID_ITF_PROTOCOL_MOUSE)),
+    TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(HID_ITF_PROTOCOL_CONSUMER)),
 };
 
 static const uint8_t s_config_descriptor[] = {
@@ -58,8 +62,10 @@ static size_t s_head;
 static size_t s_count;
 static atomic_uint s_high_water;
 static uint8_t s_queued_buttons;
+static uint16_t s_queued_consumer;
 static uint8_t s_sent_buttons;
 static bool s_sent_keys;
+static bool s_sent_consumer;
 static bool s_releasing;
 static atomic_bool s_detached;
 static bench_report_t s_inflight;
@@ -177,19 +183,39 @@ const char *hid_bench_enqueue(const kvmctl_hid_event_t *event)
         .report_id = HID_ITF_PROTOCOL_MOUSE,
         .buttons = s_queued_buttons,
     };
+    bench_report_t consumer = { .report_id = HID_ITF_PROTOCOL_CONSUMER };
+    bool queue_consumer = false;
     bool split_wheel = false;
     switch (event->type) {
-    case KVMCTL_HID_KEYBOARD_STATE:
+    case KVMCTL_HID_KEYBOARD_STATE: {
+        uint16_t report_page = event->keyboard_report_page;
         report.report_id = HID_ITF_PROTOCOL_KEYBOARD;
         report.modifiers = event->modifier_mask;
-        if (event->key_count > sizeof(report.keys)) return "invalid_capability";
+        size_t keyboard_count = 0;
+        bool has_consumer = false;
         for (size_t i = 0; i < event->key_count; ++i) {
+            uint16_t page = event->keys[i][0];
             uint16_t usage = event->keys[i][1];
-            if (event->keys[i][0] != HID_USAGE_PAGE_KEYBOARD || usage < 4 || usage > UINT8_MAX ||
-                (usage >= 0xe0 && usage <= 0xe7)) return "invalid_capability";
-            report.keys[i] = (uint8_t)usage;
+            if (report_page && page != report_page) return "invalid_capability";
+            if (page == HID_USAGE_PAGE_CONSUMER) {
+                if (usage > CONSUMER_USAGE_MAX) return "invalid_capability";
+                // The USB report holds one usage. Keep the first and validate all.
+                if (!has_consumer) consumer.consumer = usage;
+                has_consumer = true;
+            } else {
+                if (page != HID_USAGE_PAGE_KEYBOARD || keyboard_count == sizeof(report.keys) ||
+                    usage < 4 || usage > UINT8_MAX ||
+                    (usage >= 0xe0 && usage <= 0xe7)) return "invalid_capability";
+                report.keys[keyboard_count++] = (uint8_t)usage;
+            }
+        }
+        if (report_page == HID_USAGE_PAGE_CONSUMER) {
+            report = consumer;
+        } else if (report_page == 0) {
+            queue_consumer = consumer.consumer != s_queued_consumer;
         }
         break;
+    }
     case KVMCTL_HID_MOUSE_BUTTONS:
         report.buttons = event->button_mask;
         break;
@@ -212,7 +238,7 @@ const char *hid_bench_enqueue(const kvmctl_hid_event_t *event)
     default:
         return "invalid_capability";
     }
-    if (s_count + 1 + (size_t)split_wheel > REPORT_QUEUE_DEPTH) {
+    if (s_count + 1 + (size_t)(split_wheel || queue_consumer) > REPORT_QUEUE_DEPTH) {
         atomic_fetch_add(&s_overflows, 1);
         return "resource_exhausted";
     }
@@ -223,7 +249,12 @@ const char *hid_bench_enqueue(const kvmctl_hid_event_t *event)
         report.wheel = 0;
     }
     push_report(&report);
+    if (queue_consumer) {
+        push_report(&consumer);
+        s_queued_consumer = consumer.consumer;
+    }
     if (event->type == KVMCTL_HID_MOUSE_BUTTONS) s_queued_buttons = report.buttons;
+    if (report.report_id == HID_ITF_PROTOCOL_CONSUMER) s_queued_consumer = report.consumer;
     if (tud_suspended()) (void)tud_remote_wakeup();
     return NULL;
 }
@@ -233,7 +264,8 @@ void hid_bench_disarm(void)
     s_head = 0;
     s_count = 0;
     s_queued_buttons = 0;
-    if (!s_releasing && (s_sent_keys || s_sent_buttons != 0 ||
+    s_queued_consumer = 0;
+    if (!s_releasing && (s_sent_keys || s_sent_consumer != 0 || s_sent_buttons != 0 ||
                          atomic_load(&s_transfer) != TRANSFER_IDLE ||
                          s_cleanup_failed)) {
         s_releasing = true;
@@ -254,10 +286,15 @@ static bool submit_report(const bench_report_t *report)
         return true;
     }
 #endif
-    bool queued = report->report_id == HID_ITF_PROTOCOL_KEYBOARD
-        ? tud_hid_keyboard_report(report->report_id, report->modifiers, report->keys)
-        : tud_hid_mouse_report(report->report_id, report->buttons, report->x, report->y,
-                               report->wheel, report->pan);
+    bool queued;
+    if (report->report_id == HID_ITF_PROTOCOL_KEYBOARD) {
+        queued = tud_hid_keyboard_report(report->report_id, report->modifiers, report->keys);
+    } else if (report->report_id == HID_ITF_PROTOCOL_CONSUMER) {
+        queued = tud_hid_report(report->report_id, &report->consumer, sizeof(report->consumer));
+    } else {
+        queued = tud_hid_mouse_report(report->report_id, report->buttons, report->x, report->y,
+                                      report->wheel, report->pan);
+    }
     if (!queued) atomic_store(&s_transfer, TRANSFER_FAILED);
     return queued;
 }
@@ -267,6 +304,7 @@ bool hid_bench_service(bool *detached)
     *detached = atomic_exchange(&s_detached, false) || !tud_mounted();
     if (*detached) {
         s_sent_keys = false;
+        s_sent_consumer = false;
         s_sent_buttons = 0;
         s_releasing = false;
         s_cleanup_failed = false;
@@ -288,6 +326,8 @@ bool hid_bench_service(bool *detached)
         if (s_inflight.report_id == HID_ITF_PROTOCOL_KEYBOARD) {
             bool held = s_inflight.modifiers != 0 || s_inflight.keys[0] != 0;
             s_sent_keys = held || failed;
+        } else if (s_inflight.report_id == HID_ITF_PROTOCOL_CONSUMER) {
+            s_sent_consumer = s_inflight.consumer != 0 || failed;
         } else {
             if (failed) s_sent_buttons |= s_inflight.buttons;
             else s_sent_buttons = s_inflight.buttons;
@@ -303,7 +343,7 @@ bool hid_bench_service(bool *detached)
                 return false;
             }
         }
-        if (!failed && s_releasing) s_releasing = s_sent_keys || s_sent_buttons != 0;
+        if (!failed && s_releasing) s_releasing = s_sent_keys || s_sent_consumer || s_sent_buttons != 0;
     }
     if (s_releasing && now >= s_cleanup_deadline_ms) {
         s_cleanup_failed = true;
@@ -312,7 +352,8 @@ bool hid_bench_service(bool *detached)
     if (!tud_hid_ready()) return true;
     if (s_releasing) {
         const bench_report_t release = {
-            .report_id = s_sent_keys ? HID_ITF_PROTOCOL_KEYBOARD : HID_ITF_PROTOCOL_MOUSE,
+            .report_id = s_sent_consumer ? HID_ITF_PROTOCOL_CONSUMER
+                        : s_sent_keys ? HID_ITF_PROTOCOL_KEYBOARD : HID_ITF_PROTOCOL_MOUSE,
         };
         ++s_cleanup_attempts;
         (void)submit_report(&release);

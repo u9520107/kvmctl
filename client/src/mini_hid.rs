@@ -4,6 +4,7 @@ use crate::hid_protocol::Event;
 
 pub const HANDSHAKE: [u8; 2] = [0x01, 0x01];
 pub const KEEPALIVE: [u8; 1] = [0x09];
+const CONSUMER_PAGE: u16 = 0x0c;
 
 pub fn keyboard(modifier: u8, keys: &[(u16, u16)]) -> Vec<u8> {
     let mut frame = vec![0x02, modifier];
@@ -15,6 +16,14 @@ pub fn keyboard(modifier: u8, keys: &[(u16, u16)]) -> Vec<u8> {
     );
     frame.resize(8, 0);
     frame
+}
+
+pub fn consumer(keys: &[(u16, u16)]) -> Vec<u8> {
+    let usage = keys
+        .iter()
+        .find_map(|(page, usage)| (*page == CONSUMER_PAGE).then_some(*usage))
+        .unwrap_or(0);
+    vec![0x08, usage as u8, (usage >> 8) as u8]
 }
 
 pub fn relative(dx: i16, dy: i16, buttons: u8) -> Vec<u8> {
@@ -71,5 +80,24 @@ mod tests {
     #[test]
     fn non_keyboard_pages_are_not_sent_as_keyboard_usage() {
         assert_eq!(keyboard(0, &[(1, 1)]), [2, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn consumer_report_carries_volume_usage_and_release() {
+        assert_eq!(consumer(&[(0x0c, 0x00e9)]), [0x08, 0xe9, 0x00]);
+        assert_eq!(consumer(&[]), [0x08, 0, 0]);
+    }
+
+    #[test]
+    fn keyboard_releases_are_encoded_while_volume_is_held() {
+        let volume_up = (0x0c, 0x00e9);
+        for (modifiers, keys, expected) in [
+            (2, vec![volume_up, (7, 4)], [2, 2, 4, 0, 0, 0, 0, 0]),
+            (2, vec![volume_up], [2, 2, 0, 0, 0, 0, 0, 0]),
+            (0, vec![volume_up], [2, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let event = Event::KeyboardState { modifiers, keys };
+            assert_eq!(encode(&event, 0).as_deref(), Some(expected.as_slice()));
+        }
     }
 }

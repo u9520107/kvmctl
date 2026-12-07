@@ -765,6 +765,16 @@ fn sided_modifier_mask(virtual_key: u32) -> u8 {
 }
 
 fn keyboard_usage(scan_code: u32, extended: bool, virtual_key: u32) -> Option<(u16, u16)> {
+    let consumer_usage = match virtual_key {
+        0xad => 0x00e2, // Volume mute
+        0xae => 0x00ea, // Volume down
+        0xaf => 0x00e9, // Volume up
+        _ => 0,
+    };
+    if consumer_usage != 0 {
+        return Some((0x0c, consumer_usage));
+    }
+
     // Windows Scan 1 make codes for the HID Keyboard/Keypad page.
     // https://learn.microsoft.com/windows/win32/inputdev/about-keyboard-input#scan-codes
     let scan_code = if extended && scan_code <= 0xff {
@@ -971,6 +981,9 @@ mod tests {
         assert_eq!(keyboard_usage(0x4f, true, 0x23), Some((7, 0x4d)));
         assert_eq!(keyboard_usage(0x45, false, 0x13), Some((7, 0x48)));
         assert_eq!(keyboard_usage(0x45, true, 0x90), Some((7, 0x53)));
+        assert_eq!(keyboard_usage(0x30, true, 0xaf), Some((0x0c, 0x00e9)));
+        assert_eq!(keyboard_usage(0x2e, true, 0xae), Some((0x0c, 0x00ea)));
+        assert_eq!(keyboard_usage(0x20, true, 0xad), Some((0x0c, 0x00e2)));
         assert_eq!(keyboard_usage(0, false, 0), None);
     }
 
