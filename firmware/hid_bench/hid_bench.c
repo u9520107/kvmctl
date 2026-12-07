@@ -67,6 +67,7 @@ static uint8_t s_sent_buttons;
 static bool s_sent_keys;
 static bool s_sent_consumer;
 static bool s_releasing;
+static bool s_wake_requested;
 static atomic_bool s_detached;
 static bench_report_t s_inflight;
 static atomic_int s_transfer;
@@ -168,6 +169,16 @@ bool hid_bench_can_arm(void)
            atomic_load(&s_transfer) == TRANSFER_IDLE;
 }
 
+bool hid_bench_wake_if_suspended(void)
+{
+    if (!tud_suspended()) {
+        s_wake_requested = false;
+        return true;
+    }
+    if (!s_wake_requested) s_wake_requested = tud_remote_wakeup();
+    return s_wake_requested || !tud_suspended();
+}
+
 static void push_report(const bench_report_t *report)
 {
     s_reports[(s_head + s_count++) % REPORT_QUEUE_DEPTH] = *report;
@@ -255,12 +266,13 @@ const char *hid_bench_enqueue(const kvmctl_hid_event_t *event)
     }
     if (event->type == KVMCTL_HID_MOUSE_BUTTONS) s_queued_buttons = report.buttons;
     if (report.report_id == HID_ITF_PROTOCOL_CONSUMER) s_queued_consumer = report.consumer;
-    if (tud_suspended()) (void)tud_remote_wakeup();
+    (void)hid_bench_wake_if_suspended();
     return NULL;
 }
 
 void hid_bench_disarm(void)
 {
+    s_wake_requested = false;
     s_head = 0;
     s_count = 0;
     s_queued_buttons = 0;
@@ -301,6 +313,7 @@ static bool submit_report(const bench_report_t *report)
 
 bool hid_bench_service(bool *detached)
 {
+    if (!tud_suspended()) s_wake_requested = false;
     *detached = atomic_exchange(&s_detached, false) || !tud_mounted();
     if (*detached) {
         s_sent_keys = false;

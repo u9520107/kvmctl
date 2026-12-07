@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use bytes::BytesMut;
 use log::{LevelFilter, Log, Metadata, Record};
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1731,11 +1732,15 @@ impl SessionControl {
 
 struct WiredReader {
     bytes: Vec<u8>,
+    pending: VecDeque<crate::hid_protocol::Envelope>,
 }
 
 impl WiredReader {
     fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self {
+            bytes: Vec::new(),
+            pending: VecDeque::new(),
+        }
     }
 
     fn take(&mut self) -> Result<Option<Vec<u8>>> {
@@ -1787,7 +1792,7 @@ fn wired_read_available(
     if count != 0 {
         reader.bytes.extend_from_slice(&chunk[..count]);
     }
-    let mut events = Vec::new();
+    let mut events: Vec<_> = reader.pending.drain(..).collect();
     while let Some(frame) = reader.take()? {
         events.push(
             crate::hid_protocol::decode(&frame)
@@ -1803,12 +1808,20 @@ fn wired_read_one(
     deadline: Instant,
 ) -> Result<crate::hid_protocol::Envelope> {
     loop {
+        if let Some(response) = reader.pending.pop_front() {
+            return Ok(response);
+        }
         if let Some(frame) = reader.take()? {
             return crate::hid_protocol::decode(&frame)
                 .map_err(|error| anyhow::anyhow!("invalid wired HID response: {error:?}"));
         }
         ensure!(Instant::now() < deadline, "wired HID response timed out");
-        let _ = wired_read_available(port, reader)?;
+        let mut events = wired_read_available(port, reader)?;
+        if !events.is_empty() {
+            let response = events.remove(0);
+            reader.pending.extend(events);
+            return Ok(response);
+        }
     }
 }
 
@@ -6079,6 +6092,7 @@ mod tests {
                 valid.as_slice(),
             ]
             .concat(),
+            pending: VecDeque::new(),
         };
         assert_eq!(reader.take().unwrap(), Some(payload));
     }

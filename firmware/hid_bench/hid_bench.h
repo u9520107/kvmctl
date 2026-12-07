@@ -7,6 +7,7 @@
 esp_err_t hid_bench_init(const uint8_t fingerprint[32]);
 bool hid_bench_attached(void);
 bool hid_bench_can_arm(void);
+bool hid_bench_wake_if_suspended(void);
 const char *hid_bench_enqueue(const kvmctl_hid_event_t *event);
 void hid_bench_disarm(void);
 bool hid_bench_service(bool *detached);

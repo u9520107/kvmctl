@@ -6,6 +6,7 @@ root = Path(__file__).parent
 transport = (root / "main/transport.c").read_text()
 admin = (root / "main/usb_admin.c").read_text()
 client = (root.parent / "client/src/transport.rs").read_text()
+hid = (root / "hid_bench/hid_bench.c").read_text()
 
 
 def block(source: str, name: str) -> str:
@@ -21,6 +22,9 @@ def block(source: str, name: str) -> str:
 
 receive = block(transport, "transport_wired_receive")
 service = block(transport, "service_bench_locked")
+wired_open = block(transport, "transport_wired_open_for_client")
+disconnect = block(transport, "disconnect_wired_locked")
+reap = block(transport, "reap_wired_slots_locked")
 assert "transport_wired_open_for_client" in transport
 assert "transport_wired_close_for_client" in transport
 assert "wired_last_activity_ms" in transport
@@ -29,7 +33,11 @@ assert "wired_watchdog_locked(now" in service
 assert "event.sequence != slot->control_sequence" in receive
 assert "event.sequence != slot->input_sequence" in receive
 assert "slot->motion_sequence" in receive
-assert "hid_bench_cleanup_complete" in block(transport, "reap_wired_slots_locked")
+assert "slot->wired = false" in disconnect
+assert "!slot->wired_session" in reap
+assert "!atomic_load(&slot->close_requested)" in reap
+assert "hid_bench_cleanup_complete" in reap
+assert "xEventGroupClearBits(slot->events, BIT_CLOSED)" in wired_open
 
 assert "ADMIN_WIRED_OPEN" in admin
 assert "ADMIN_WIRED_CLOSE" in admin
@@ -38,6 +46,12 @@ assert "WIRED_MAX_PAYLOAD" in admin
 assert "wired_checksum" in admin
 assert "transport_wired_receive(s_request, len)" in admin
 assert "write_wired_frame(wired_response" in admin
+
+arm = transport.split("case KVMCTL_HID_BENCH_ARM:", 1)[1].split("case KVMCTL_HID_LIVE_INPUT_DISARM:", 1)[0]
+assert arm.index("atomic_load(&s_peers[slot].application_authorized)") < arm.index("hid_bench_wake_if_suspended()")
+assert "!s_peers[slot].wired || hid_bench_wake_if_suspended()" in arm
+assert "s_wake_requested = tud_remote_wakeup()" in block(hid, "hid_bench_wake_if_suspended")
+assert "if (!tud_hid_ready()) return true;" in block(hid, "hid_bench_service")
 
 assert "pub(crate) fn run_wired_session" in client
 assert "WiredReader" in client

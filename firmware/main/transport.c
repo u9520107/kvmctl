@@ -70,6 +70,7 @@ typedef struct {
     atomic_bool application_authorized;
     bool usb;
     bool wired;
+    bool wired_session;
     uint64_t wired_last_activity_ms;
     uint8_t client_fingerprint[32];
     uint32_t generation;
@@ -209,6 +210,7 @@ static bool queue_response(transport_peer_t *slot, const kvmctl_hid_event_t *eve
 static bool queue_state_locked(transport_peer_t *slot, const kvmctl_hid_event_t *request);
 static void queue_state_to_peers_locked(void);
 static void stop_heap_monitor_if_idle(void);
+static void begin_lease_cleanup_locked(lease_log_snapshot_t *log);
 
 static int peer_index(const transport_peer_t *slot)
 {
@@ -659,7 +661,8 @@ static int accept_scripted_event_locked(int slot, const kvmctl_hid_event_t *even
             (event->type == KVMCTL_HID_LIVE_INPUT_ARM || !s_peers[slot].live_input_protocol) &&
             lease_held_empty(&s_lease) && hid_bench_can_arm() &&
             !atomic_load(&s_peers[slot].close_requested) &&
-            atomic_load(&s_peers[slot].application_authorized)) {
+            atomic_load(&s_peers[slot].application_authorized) &&
+            (!s_peers[slot].wired || hid_bench_wake_if_suspended())) {
             if (queue_state_locked(&s_peers[slot], event)) s_bench_owner = &s_peers[slot];
             else result = -1;
             break;
@@ -772,7 +775,8 @@ static void reap_wired_slots_locked(void)
 {
     for (size_t i = 0; i < MAX_TRANSPORT_PEERS; ++i) {
         transport_peer_t *slot = &s_peers[i];
-        if (!atomic_load(&slot->active) || slot->wired || slot->peer ||
+        if (!atomic_load(&slot->active) || slot->wired || !slot->wired_session ||
+            !atomic_load(&slot->close_requested) || slot->peer ||
             s_bench_owner == slot || s_live_disarm.peer == slot ||
             !hid_bench_cleanup_complete()) continue;
         atomic_fetch_sub(&s_open_channels, slot->open_channels);
@@ -792,9 +796,11 @@ static void reap_wired_slots_locked(void)
         mbedtls_platform_zeroize(slot->session_id, sizeof(slot->session_id));
         slot->session_id_seen = false;
         atomic_store(&slot->close_requested, false);
+        slot->wired_session = false;
         atomic_store(&slot->active, false);
         atomic_fetch_sub(&s_active_peers, 1);
         stop_heap_monitor_if_idle();
+        xEventGroupSetBits(slot->events, BIT_CLOSED);
     }
 }
 
@@ -1496,7 +1502,7 @@ esp_err_t transport_wired_open_for_client(const uint8_t fingerprint[32],
     transport_peer_t *slot = NULL;
     for (size_t i = 0; i < MAX_TRANSPORT_PEERS; ++i) {
         if (atomic_load(&s_peers[i].active) &&
-            (s_peers[i].wired || memcmp(s_peers[i].client_fingerprint, fingerprint, 32) == 0)) {
+            (s_peers[i].wired_session || memcmp(s_peers[i].client_fingerprint, fingerprint, 32) == 0)) {
             portEXIT_CRITICAL(&s_peer_mux);
             return ESP_ERR_INVALID_STATE;
         }
@@ -1508,8 +1514,9 @@ esp_err_t transport_wired_open_for_client(const uint8_t fingerprint[32],
     }
     slot->generation = ++s_generation_counter;
     if (slot->generation == 0) slot->generation = ++s_generation_counter;
-    slot->usb = true;
+    slot->usb = false;
     slot->wired = true;
+    slot->wired_session = true;
     slot->wired_last_activity_ms = (uint64_t)esp_timer_get_time() / 1000ULL;
     slot->peer = NULL;
     slot->open_channels = 4;
@@ -1530,6 +1537,7 @@ esp_err_t transport_wired_open_for_client(const uint8_t fingerprint[32],
     atomic_store(&slot->identity_rejected, false);
     atomic_store(&slot->close_requested, false);
     atomic_store(&slot->application_authorized, true);
+    xEventGroupClearBits(slot->events, BIT_CLOSED);
     int response_peer = peer_index(slot);
     if (response_peer >= 0) {
         portENTER_CRITICAL(&s_response_mux[response_peer]);
@@ -1539,6 +1547,7 @@ esp_err_t transport_wired_open_for_client(const uint8_t fingerprint[32],
     }
     atomic_fetch_add(&s_active_peers, 1);
     atomic_fetch_add(&s_open_channels, 4);
+    atomic_store(&slot->active, true);
     portEXIT_CRITICAL(&s_peer_mux);
     return ESP_OK;
 }
@@ -1731,6 +1740,7 @@ static esp_err_t transport_offer_internal(const uint8_t *client_fingerprint,
         if (slot->generation == 0) slot->generation = ++s_generation_counter;
         slot->usb = !client_fingerprint;
         slot->wired = false;
+        slot->wired_session = false;
         slot->wired_last_activity_ms = 0;
         memset(slot->client_fingerprint, 0, sizeof(slot->client_fingerprint));
         if (client_fingerprint) memcpy(slot->client_fingerprint, client_fingerprint, 32);
@@ -1841,6 +1851,13 @@ esp_err_t transport_close(void)
     lease_lock();
     (void)lease_restart(&s_lease);
     begin_lease_cleanup_locked(&lease_log);
+    uint64_t now = (uint64_t)esp_timer_get_time() / 1000ULL;
+    for (size_t i = 0; i < MAX_TRANSPORT_PEERS; ++i) {
+        if (atomic_load(&s_peers[i].active) && s_peers[i].wired)
+            disconnect_wired_locked(&s_peers[i], now, &lease_log);
+    }
+    finish_lease_cleanup_locked(&lease_log);
+    reap_wired_slots_locked();
     lease_unlock();
     emit_lease_log(&lease_log);
     for (size_t i = 0; i < MAX_TRANSPORT_PEERS; ++i) {

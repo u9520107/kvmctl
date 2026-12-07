@@ -1608,13 +1608,47 @@ mod serial {
             session_id: &[u8; 16],
         ) -> Result<(), String> {
             let id = random_id()?;
-            let response = self.exchange(&encode_wired_request(
+            let response = self.exchange_wired_close(&encode_wired_request(
                 WIRED_CLOSE_COMMAND,
                 &id,
                 fingerprint,
                 session_id,
             ))?;
             decode_mutation_response(&response, &id, WIRED_CLOSE_COMMAND)
+        }
+
+        fn exchange_wired_close(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+            if payload.len() > MAX_FRAME {
+                return Err("request too large".into());
+            }
+            self.write_frame(payload)?;
+            loop {
+                let mut prefix = [0u8; 4];
+                self.read_exact(&mut prefix)?;
+                if u32::from_be_bytes(prefix) == WIRED_FRAME_MAGIC {
+                    let mut header = [0u8; 2];
+                    self.read_exact(&mut header)?;
+                    let length = u16::from_be_bytes(header) as usize;
+                    if !(1..=crate::hid_protocol::MAX_CONTROL).contains(&length) {
+                        return Err("invalid trailing wired frame length".into());
+                    }
+                    let mut body = vec![0u8; length + 4];
+                    self.read_exact(&mut body)?;
+                    if u32::from_be_bytes(body[length..].try_into().unwrap())
+                        != super::wired_checksum(&body[..length])
+                    {
+                        return Err("invalid trailing wired frame checksum".into());
+                    }
+                    continue;
+                }
+                let length = u32::from_be_bytes(prefix) as usize;
+                if length == 0 || length > MAX_FRAME {
+                    return Err("invalid response frame length".into());
+                }
+                let mut response = vec![0u8; length];
+                self.read_exact(&mut response)?;
+                return Ok(response);
+            }
         }
 
         pub(crate) fn wifi_quality(&mut self) -> Result<WifiQuality, String> {

@@ -37,6 +37,7 @@
 #define WIRED_FRAME_MAGIC 0x4b564d57u
 #define WIRED_MAX_PAYLOAD KVMCTL_HID_MAX_CONTROL
 #define WIRED_FRAME_OVERHEAD 10u
+#define ADMIN_RX_POLL_MS 20
 
 typedef struct {
     const uint8_t *data;
@@ -618,6 +619,20 @@ static bool write_wired_frame(const uint8_t *payload, size_t len)
            uart_wait_tx_done(ADMIN_UART, pdMS_TO_TICKS(1000)) == ESP_OK;
 }
 
+static bool service_wired_responses(void)
+{
+    uint8_t wired_response[KVMCTL_HID_MAX_CONTROL];
+    size_t wired_response_len;
+    while (transport_wired_pop_response(wired_response, sizeof(wired_response),
+                                         &wired_response_len)) {
+        if (!write_wired_frame(wired_response, wired_response_len)) {
+            transport_wired_abort();
+            return false;
+        }
+    }
+    return true;
+}
+
 static void discard_serial_prefix(size_t count)
 {
     if (count >= s_serial_stream_len) {
@@ -683,7 +698,7 @@ read_more:
         }
         int read = uart_read_bytes(ADMIN_UART, s_serial_stream + s_serial_stream_len,
                                    sizeof(s_serial_stream) - s_serial_stream_len,
-                                   pdMS_TO_TICKS(1000));
+                                   pdMS_TO_TICKS(ADMIN_RX_POLL_MS));
         if (read <= 0) return false;
         s_serial_stream_len += (size_t)read;
     }
@@ -695,27 +710,23 @@ static void admin_task(void *arg)
     for (;;) {
         size_t len = 0;
         bool wired_frame = false;
-        if (!read_serial_frame(s_request, sizeof(s_request), &len, &wired_frame)) continue;
         admin_request_t request = {0};
-        request_decode_result_t decoded = decode_request(s_request, len, &request);
-        if (!wired_frame && decoded != REQUEST_INVALID) {
-            size_t response_len = decoded == REQUEST_UNSUPPORTED_VERSION
-                ? encode_error(&request, 4)
-                : dispatch_request(&request);
-            if (response_len != 0) write_frame(s_response, response_len);
-        } else if (transport_wired_active()) {
-            if (!transport_wired_receive(s_request, len)) {
-                transport_wired_abort();
+        if (read_serial_frame(s_request, sizeof(s_request), &len, &wired_frame)) {
+            request_decode_result_t decoded = decode_request(s_request, len, &request);
+            if (!wired_frame && decoded != REQUEST_INVALID) {
+                size_t response_len = decoded == REQUEST_UNSUPPORTED_VERSION
+                    ? encode_error(&request, 4)
+                    : dispatch_request(&request);
+                if (response_len != 0) write_frame(s_response, response_len);
+            } else if (transport_wired_active()) {
+                if (!transport_wired_receive(s_request, len)) {
+                    transport_wired_abort();
+                }
             }
+            mbedtls_platform_zeroize(request.passphrase, sizeof(request.passphrase));
+            mbedtls_platform_zeroize(s_request, len);
         }
-        uint8_t wired_response[KVMCTL_HID_MAX_CONTROL];
-        size_t wired_response_len;
-        while (transport_wired_pop_response(wired_response, sizeof(wired_response),
-                                            &wired_response_len)) {
-            if (!write_wired_frame(wired_response, wired_response_len)) break;
-        }
-        mbedtls_platform_zeroize(request.passphrase, sizeof(request.passphrase));
-        mbedtls_platform_zeroize(s_request, len);
+        (void)service_wired_responses();
     }
 }
 
