@@ -25,6 +25,25 @@ builds `firmware\build\windows-production\kvmctl_firmware.bin`. The first build 
 pinned components from the ESP Component Registry. The build does not flash a
 board.
 
+### USB-UART application baud rate
+
+The default is 115200 baud. To build at another rate, open **kvmctl hardware
+profile → USB-UART application baud rate** in `idf.py menuconfig`, or set
+`CONFIG_KVMCTL_USB_UART_BAUD=460800` in the build directory's `sdkconfig` and
+rebuild. The setting accepts 57600–2000000 baud. Set the Windows client's
+`KVMCTL_USB_UART_BAUD` environment variable to the same rate. The application
+switches UART0 when it starts USB administration. Boot output and esptool
+flashing use 115200 baud.
+
+### Direct wired HID
+
+The enrolled Windows client can use `wired-test COM6` while Wi-Fi is disabled,
+then `wired COM6` for live capture. UART0 carries existing administration frames
+plus bounded HID envelopes on the same reader/writer. Wired mode uses normal
+lease, session ID, epoch, arm/disarm, heartbeat, escape, and TinyUSB neutral
+cleanup paths. An independent 3.5-second wired watchdog discards queued input,
+releases held reports, and requires deliberate re-arming after reconnect.
+
 ## Scripted USB HID bench
 
 Use the same Windows setup with an explicit bench build. Copy the normal image

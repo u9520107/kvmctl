@@ -34,6 +34,7 @@ extern bool esp_peer_remote_fingerprint_rejected(esp_peer_handle_t peer);
 #define RESPONSE_QUEUE_DEPTH 4
 #define INPUT_SEQUENCE_BASE 0x8000000000000000ULL
 #define PEER_CLEANUP_WAIT_MS 500
+#define WIRED_WATCHDOG_MS 3500
 #define BIT_ANSWER BIT0
 #define BIT_FAILED BIT1
 #define BIT_CLOSED BIT2
@@ -68,6 +69,8 @@ typedef struct {
     atomic_bool identity_rejected;
     atomic_bool application_authorized;
     bool usb;
+    bool wired;
+    uint64_t wired_last_activity_ms;
     uint8_t client_fingerprint[32];
     uint32_t generation;
     peer_sdp_t *sdp;
@@ -205,6 +208,7 @@ static void finish_event_timing(uint64_t started_us)
 static bool queue_response(transport_peer_t *slot, const kvmctl_hid_event_t *event);
 static bool queue_state_locked(transport_peer_t *slot, const kvmctl_hid_event_t *request);
 static void queue_state_to_peers_locked(void);
+static void stop_heap_monitor_if_idle(void);
 
 static int peer_index(const transport_peer_t *slot)
 {
@@ -325,6 +329,44 @@ static void finish_lease_cleanup_locked(lease_log_snapshot_t *log)
                                (uint64_t)esp_timer_get_time() / 1000ULL);
     }
     queue_state_to_peers_locked();
+}
+
+static transport_peer_t *wired_slot_locked(void)
+{
+    for (size_t i = 0; i < MAX_TRANSPORT_PEERS; ++i) {
+        if (s_peers[i].wired && atomic_load(&s_peers[i].active)) return &s_peers[i];
+    }
+    return NULL;
+}
+
+static void disconnect_wired_locked(transport_peer_t *slot, uint64_t now,
+                                    lease_log_snapshot_t *log)
+{
+    if (!slot || !slot->wired) return;
+    bool owner = s_lease.active &&
+                 memcmp(s_lease.owner, slot->client_fingerprint, LEASE_ID_SIZE) == 0;
+    bool pending = s_lease.pending &&
+                   memcmp(s_lease.pending_requester, slot->client_fingerprint, LEASE_ID_SIZE) == 0;
+    slot->wired = false;
+    atomic_store(&slot->application_authorized, false);
+    atomic_store(&slot->close_requested, true);
+    slot->wired_last_activity_ms = 0;
+    if (owner || pending) {
+        if (lease_revoke(&s_lease, slot->client_fingerprint, now) == LEASE_REVOKED && owner) {
+            begin_lease_cleanup_locked(log);
+        }
+    }
+}
+
+static void wired_watchdog_locked(uint64_t now, lease_log_snapshot_t *log)
+{
+    transport_peer_t *slot = wired_slot_locked();
+    if (slot && slot->wired && now >= slot->wired_last_activity_ms &&
+        now - slot->wired_last_activity_ms >= WIRED_WATCHDOG_MS) {
+        lease_log_locked(log, true, "wired watchdog expired slot=%d t_ms=%llu",
+                         peer_index(slot), (unsigned long long)now);
+        disconnect_wired_locked(slot, now, log);
+    }
 }
 
 static void begin_lease_cleanup_locked(lease_log_snapshot_t *log)
@@ -612,7 +654,7 @@ static int accept_scripted_event_locked(int slot, const kvmctl_hid_event_t *even
         }
         if (event->type == KVMCTL_HID_LIVE_INPUT_ARM && s_bench_owner != &s_peers[slot])
             s_peers[slot].live_input_protocol = true;
-        if (!s_peers[slot].usb && !s_bench_owner && !s_lease.pending &&
+        if ((s_peers[slot].usb || s_peers[slot].wired) && !s_bench_owner && !s_lease.pending &&
             !s_lease_cleanup_pending &&
             (event->type == KVMCTL_HID_LIVE_INPUT_ARM || !s_peers[slot].live_input_protocol) &&
             lease_held_empty(&s_lease) && hid_bench_can_arm() &&
@@ -675,7 +717,7 @@ static int accept_scripted_event_locked(int slot, const kvmctl_hid_event_t *even
                 if (live) revoke_bench_owner_locked(now, lease_log);
                 else bench_disarm_locked();
                 result = 2;
-            } else if (live && !live_motion) {
+            } else if ((live && !live_motion) || (s_peers[slot].wired && !s_live_report_pending)) {
                 s_live_report_pending = true;
                 s_live_report_sequence = event->sequence;
             }
@@ -724,6 +766,36 @@ static void stop_heap_monitor_if_idle(void)
     atomic_store(&s_total_soc_cpu_us, total - atomic_load(&s_soc_cpu_start));
     heap_caps_monitor_local_minimum_free_size_stop();
     atomic_store(&s_heap_monitor, false);
+}
+
+static void reap_wired_slots_locked(void)
+{
+    for (size_t i = 0; i < MAX_TRANSPORT_PEERS; ++i) {
+        transport_peer_t *slot = &s_peers[i];
+        if (!atomic_load(&slot->active) || slot->wired || slot->peer ||
+            s_bench_owner == slot || s_live_disarm.peer == slot ||
+            !hid_bench_cleanup_complete()) continue;
+        atomic_fetch_sub(&s_open_channels, slot->open_channels);
+        slot->open_channels = 0;
+        slot->usb = false;
+        memset(&slot->control, 0, sizeof(slot->control));
+        memset(&slot->input, 0, sizeof(slot->input));
+        memset(&slot->motion_ordered, 0, sizeof(slot->motion_ordered));
+        memset(&slot->motion, 0, sizeof(slot->motion));
+        int response_peer = peer_index(slot);
+        if (response_peer >= 0) {
+            portENTER_CRITICAL(&s_response_mux[response_peer]);
+            memset(&slot->responses, 0, sizeof(slot->responses));
+            portEXIT_CRITICAL(&s_response_mux[response_peer]);
+        }
+        mbedtls_platform_zeroize(slot->client_fingerprint, sizeof(slot->client_fingerprint));
+        mbedtls_platform_zeroize(slot->session_id, sizeof(slot->session_id));
+        slot->session_id_seen = false;
+        atomic_store(&slot->close_requested, false);
+        atomic_store(&slot->active, false);
+        atomic_fetch_sub(&s_active_peers, 1);
+        stop_heap_monitor_if_idle();
+    }
 }
 
 static int capture_peer_log(const char *format, va_list args)
@@ -1335,6 +1407,7 @@ static void certificate_task(void *arg)
 
 static void service_bench_locked(uint64_t now, lease_log_snapshot_t *log)
 {
+    wired_watchdog_locked(now, log);
     if (s_bench_owner) {
         if (!atomic_load(&s_bench_owner->active) ||
             !atomic_load(&s_bench_owner->application_authorized) ||
@@ -1362,6 +1435,7 @@ static void service_bench_locked(uint64_t now, lease_log_snapshot_t *log)
         s_live_disarm.peer = NULL;
     }
     finish_lease_cleanup_locked(log);
+    reap_wired_slots_locked();
 }
 
 static void hid_bench_task(void *arg)
@@ -1406,6 +1480,191 @@ esp_err_t transport_init(void)
     if (status != ESP_OK) return status;
     if (xTaskCreate(hid_bench_task, "hid_bench", 4096, NULL, 4, NULL) != pdPASS) return ESP_ERR_NO_MEM;
     return ESP_OK;
+}
+
+esp_err_t transport_wired_open_for_client(const uint8_t fingerprint[32],
+                                          const uint8_t session_id[16])
+{
+    if (!fingerprint || !session_id || !client_auth_is_enrolled(fingerprint)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t any_session = 0;
+    for (size_t i = 0; i < 16; ++i) any_session |= session_id[i];
+    if (any_session == 0) return ESP_ERR_INVALID_ARG;
+
+    portENTER_CRITICAL(&s_peer_mux);
+    transport_peer_t *slot = NULL;
+    for (size_t i = 0; i < MAX_TRANSPORT_PEERS; ++i) {
+        if (atomic_load(&s_peers[i].active) &&
+            (s_peers[i].wired || memcmp(s_peers[i].client_fingerprint, fingerprint, 32) == 0)) {
+            portEXIT_CRITICAL(&s_peer_mux);
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (!slot && !atomic_load(&s_peers[i].active)) slot = &s_peers[i];
+    }
+    if (!slot) {
+        portEXIT_CRITICAL(&s_peer_mux);
+        return ESP_ERR_NO_MEM;
+    }
+    slot->generation = ++s_generation_counter;
+    if (slot->generation == 0) slot->generation = ++s_generation_counter;
+    slot->usb = true;
+    slot->wired = true;
+    slot->wired_last_activity_ms = (uint64_t)esp_timer_get_time() / 1000ULL;
+    slot->peer = NULL;
+    slot->open_channels = 4;
+    slot->control = (echo_channel_t){.open = true};
+    slot->input = (echo_channel_t){.open = true};
+    slot->motion_ordered = (echo_channel_t){.open = true};
+    slot->motion = (echo_channel_t){.open = true};
+    slot->input_sequence = INPUT_SEQUENCE_BASE;
+    slot->control_sequence = 0;
+    slot->motion_sequence = 0;
+    slot->motion_sequence_seen = false;
+    slot->heartbeat_ack_supported = false;
+    slot->live_input_protocol = false;
+    slot->session_id_seen = true;
+    memcpy(slot->client_fingerprint, fingerprint, sizeof(slot->client_fingerprint));
+    memcpy(slot->session_id, session_id, sizeof(slot->session_id));
+    atomic_store(&slot->failed, false);
+    atomic_store(&slot->identity_rejected, false);
+    atomic_store(&slot->close_requested, false);
+    atomic_store(&slot->application_authorized, true);
+    int response_peer = peer_index(slot);
+    if (response_peer >= 0) {
+        portENTER_CRITICAL(&s_response_mux[response_peer]);
+        slot->response_sequence = 0;
+        memset(&slot->responses, 0, sizeof(slot->responses));
+        portEXIT_CRITICAL(&s_response_mux[response_peer]);
+    }
+    atomic_fetch_add(&s_active_peers, 1);
+    atomic_fetch_add(&s_open_channels, 4);
+    portEXIT_CRITICAL(&s_peer_mux);
+    return ESP_OK;
+}
+
+esp_err_t transport_wired_close_for_client(const uint8_t fingerprint[32],
+                                           const uint8_t session_id[16])
+{
+    if (!fingerprint || !session_id) return ESP_ERR_INVALID_ARG;
+    lease_log_snapshot_t log = {0};
+    lease_lock();
+    transport_peer_t *slot = wired_slot_locked();
+    bool had_slot = slot != NULL;
+    if (!slot || memcmp(slot->client_fingerprint, fingerprint, 32) != 0 ||
+        memcmp(slot->session_id, session_id, 16) != 0) {
+        lease_unlock();
+        return had_slot ? ESP_ERR_INVALID_STATE : ESP_OK;
+    }
+    disconnect_wired_locked(slot, (uint64_t)esp_timer_get_time() / 1000ULL, &log);
+    finish_lease_cleanup_locked(&log);
+    reap_wired_slots_locked();
+    lease_unlock();
+    emit_lease_log(&log);
+    return ESP_OK;
+}
+
+void transport_wired_abort(void)
+{
+    lease_log_snapshot_t log = {0};
+    lease_lock();
+    transport_peer_t *slot = wired_slot_locked();
+    if (slot) {
+        disconnect_wired_locked(slot, (uint64_t)esp_timer_get_time() / 1000ULL, &log);
+        finish_lease_cleanup_locked(&log);
+        reap_wired_slots_locked();
+    }
+    lease_unlock();
+    emit_lease_log(&log);
+}
+
+bool transport_wired_active(void)
+{
+    bool active = false;
+    lease_lock();
+    transport_peer_t *slot = wired_slot_locked();
+    active = slot && atomic_load(&slot->application_authorized);
+    lease_unlock();
+    return active;
+}
+
+bool transport_wired_receive(const uint8_t *data, size_t length)
+{
+    if (!data || length == 0 || length > KVMCTL_HID_MAX_CONTROL) return false;
+    kvmctl_hid_event_t event;
+    bool decoded = kvmctl_hid_decode(data, length, false, &event);
+    if (!decoded) decoded = kvmctl_hid_decode(data, length, true, &event);
+    if (!decoded) return false;
+    bool motion_channel = event.type == KVMCTL_HID_MOTION;
+    bool input_channel = event.type >= KVMCTL_HID_KEYBOARD_STATE &&
+                         event.type <= KVMCTL_HID_WHEEL;
+    bool control_channel = !motion_channel && !input_channel;
+
+    lease_log_snapshot_t log = {0};
+    bool accepted = false;
+    lease_lock();
+    transport_peer_t *slot = wired_slot_locked();
+    if (slot && atomic_load(&slot->application_authorized)) {
+        uint64_t now = (uint64_t)esp_timer_get_time() / 1000ULL;
+        lease_tick_locked(now, &log);
+        slot = wired_slot_locked();
+    }
+    if (slot && atomic_load(&slot->application_authorized)) {
+        if ((motion_channel && slot->motion_sequence_seen && event.sequence <= slot->motion_sequence) ||
+            (input_channel && event.sequence != slot->input_sequence) ||
+            (control_channel && event.sequence != slot->control_sequence)) {
+            atomic_fetch_add(&s_scripted_drops, 1);
+            accepted = true;
+        } else {
+            uint64_t now = (uint64_t)esp_timer_get_time() / 1000ULL;
+            int result = accept_scripted_event_locked(peer_index(slot), &event, motion_channel,
+                                                      now, &log);
+            if (result > 0 && input_channel) ++slot->input_sequence;
+            if (result > 0 && control_channel) ++slot->control_sequence;
+            if (result > 0 && motion_channel) {
+                slot->motion_sequence = event.sequence;
+                slot->motion_sequence_seen = true;
+            }
+            slot->wired_last_activity_ms = now;
+            accepted = result >= 0;
+        }
+    }
+    lease_unlock();
+    emit_lease_log(&log);
+    return accepted;
+}
+
+bool transport_wired_pop_response(uint8_t *data, size_t capacity, size_t *length)
+{
+    if (!data || !length) return false;
+    *length = 0;
+    lease_lock();
+    transport_peer_t *slot = wired_slot_locked();
+    if (!slot) {
+        lease_unlock();
+        return false;
+    }
+    int peer = peer_index(slot);
+    if (peer < 0) {
+        lease_unlock();
+        return false;
+    }
+    bool found = false;
+    portENTER_CRITICAL(&s_response_mux[peer]);
+    if (slot->responses.count) {
+        uint8_t index = slot->responses.head;
+        size_t size = slot->responses.size[index];
+        if (size <= capacity) {
+            memcpy(data, slot->responses.data[index], size);
+            *length = size;
+            slot->responses.head = (uint8_t)((index + 1) % RESPONSE_QUEUE_DEPTH);
+            --slot->responses.count;
+            found = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_response_mux[peer]);
+    lease_unlock();
+    return found;
 }
 
 static transport_peer_t *find_slot(const uint8_t *fingerprint, uint32_t generation)
@@ -1471,6 +1730,8 @@ static esp_err_t transport_offer_internal(const uint8_t *client_fingerprint,
         slot->generation = ++s_generation_counter;
         if (slot->generation == 0) slot->generation = ++s_generation_counter;
         slot->usb = !client_fingerprint;
+        slot->wired = false;
+        slot->wired_last_activity_ms = 0;
         memset(slot->client_fingerprint, 0, sizeof(slot->client_fingerprint));
         if (client_fingerprint) memcpy(slot->client_fingerprint, client_fingerprint, 32);
         atomic_fetch_add(&s_active_peers, 1);

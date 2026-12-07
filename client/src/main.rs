@@ -42,6 +42,16 @@ const TRANSPORT_CLOSE_COMMAND: u64 = 0x68;
 const TRANSPORT_STATUS_COMMAND: u64 = 0x69;
 const WIFI_QUALITY_COMMAND: u64 = 0x6a;
 const TRANSPORT_DIAGNOSTIC_COMMAND: u64 = 0x6b;
+const WIRED_OPEN_COMMAND: u64 = 0x6c;
+const WIRED_CLOSE_COMMAND: u64 = 0x6d;
+const WIRED_FRAME_MAGIC: u32 = 0x4b56_4d57;
+const WIRED_FRAME_OVERHEAD: usize = 10;
+
+fn wired_checksum(data: &[u8]) -> u32 {
+    data.iter().fold(2166136261u32, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(16777619)
+    })
+}
 
 #[derive(Debug)]
 struct Status {
@@ -305,6 +315,21 @@ fn encode_transport_offer_request(request_id: &[u8; 16], sdp: &str) -> Result<Ve
         return Err("SDP exceeds USB signaling frame limit".into());
     }
     Ok(request)
+}
+
+fn encode_wired_request(
+    command: u64,
+    request_id: &[u8; 16],
+    fingerprint: &[u8; 32],
+    session_id: &[u8; 16],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(52);
+    put_head(&mut payload, 5, 2);
+    put_uint(&mut payload, 0);
+    put_bytes(&mut payload, fingerprint);
+    put_uint(&mut payload, 1);
+    put_bytes(&mut payload, session_id);
+    encode_request(command, request_id, &payload)
 }
 
 fn decode_transport_offer_response(data: &[u8], request_id: &[u8; 16]) -> Result<String, String> {
@@ -1298,7 +1323,7 @@ mod serial {
     }
 
     impl Port {
-        fn set_read_timeout_ms(&mut self, read_timeout_ms: u32) -> Result<(), String> {
+        pub(crate) fn set_read_timeout_ms(&mut self, read_timeout_ms: u32) -> Result<(), String> {
             let timeouts = COMMTIMEOUTS {
                 ReadIntervalTimeout: 10,
                 ReadTotalTimeoutMultiplier: 0,
@@ -1316,6 +1341,15 @@ mod serial {
             if !name.starts_with("COM") || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
                 return Err("invalid COM port".into());
             }
+            let baud = match std::env::var("KVMCTL_USB_UART_BAUD") {
+                Ok(value) => value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|baud| (57_600..=2_000_000).contains(baud)),
+                Err(std::env::VarError::NotPresent) => Some(115_200),
+                Err(std::env::VarError::NotUnicode(_)) => None,
+            }
+            .ok_or("KVMCTL_USB_UART_BAUD must be an integer from 57600 to 2000000")?;
             let path: Vec<u16> = OsStr::new(&format!(r"\\.\{name}"))
                 .encode_wide()
                 .chain(Some(0))
@@ -1340,14 +1374,16 @@ mod serial {
             if unsafe { GetCommState(handle, &mut dcb) } == 0 {
                 return Err(win_error("cannot read serial settings"));
             }
-            dcb.BaudRate = 115200;
+            dcb.BaudRate = baud;
             dcb.ByteSize = 8;
             dcb.Parity = NOPARITY;
             dcb.StopBits = ONESTOPBIT;
             // Binary, no parity/flow control, DTR and RTS disabled (avoids reset pulses).
             dcb._bitfield = 1;
             if unsafe { SetCommState(handle, &dcb) } == 0 {
-                return Err(win_error("cannot apply serial settings"));
+                return Err(win_error(&format!(
+                    "cannot apply serial settings at {baud} baud"
+                )));
             }
             port.set_read_timeout_ms(SERIAL_READ_TIMEOUT_MS)?;
             unsafe {
@@ -1374,6 +1410,44 @@ mod serial {
                 bytes = &bytes[written as usize..];
             }
             Ok(())
+        }
+
+        pub(crate) fn write_frame(&mut self, payload: &[u8]) -> Result<(), String> {
+            if payload.is_empty() || payload.len() > MAX_FRAME {
+                return Err("invalid serial frame length".into());
+            }
+            self.write_all(&(payload.len() as u32).to_be_bytes())?;
+            self.write_all(payload)
+        }
+
+        pub(crate) fn write_wired_frame(&mut self, payload: &[u8]) -> Result<(), String> {
+            if payload.is_empty() || payload.len() > crate::hid_protocol::MAX_CONTROL {
+                return Err("invalid wired frame length".into());
+            }
+            let checksum = super::wired_checksum(payload);
+            let mut frame = Vec::with_capacity(payload.len() + super::WIRED_FRAME_OVERHEAD);
+            frame.extend_from_slice(&super::WIRED_FRAME_MAGIC.to_be_bytes());
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            frame.extend_from_slice(payload);
+            frame.extend_from_slice(&checksum.to_be_bytes());
+            self.write_all(&frame)
+        }
+
+        pub(crate) fn read_chunk(&mut self, bytes: &mut [u8]) -> Result<usize, String> {
+            let mut read = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.0,
+                    bytes.as_mut_ptr(),
+                    bytes.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(win_error("serial read failed"));
+            }
+            Ok(read as usize)
         }
 
         fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), String> {
@@ -1513,6 +1587,36 @@ mod serial {
             decode_transport_diagnostic_response(&response, &id)
         }
 
+        pub(crate) fn wired_open(
+            &mut self,
+            fingerprint: &[u8; 32],
+            session_id: &[u8; 16],
+        ) -> Result<(), String> {
+            let id = random_id()?;
+            let response = self.exchange(&encode_wired_request(
+                WIRED_OPEN_COMMAND,
+                &id,
+                fingerprint,
+                session_id,
+            ))?;
+            decode_mutation_response(&response, &id, WIRED_OPEN_COMMAND)
+        }
+
+        pub(crate) fn wired_close(
+            &mut self,
+            fingerprint: &[u8; 32],
+            session_id: &[u8; 16],
+        ) -> Result<(), String> {
+            let id = random_id()?;
+            let response = self.exchange(&encode_wired_request(
+                WIRED_CLOSE_COMMAND,
+                &id,
+                fingerprint,
+                session_id,
+            ))?;
+            decode_mutation_response(&response, &id, WIRED_CLOSE_COMMAND)
+        }
+
         pub(crate) fn wifi_quality(&mut self) -> Result<WifiQuality, String> {
             let id = random_id()?;
             self.set_read_timeout_ms(WIFI_QUALITY_READ_TIMEOUT_MS)?;
@@ -1527,8 +1631,7 @@ mod serial {
             if payload.len() > MAX_FRAME {
                 return Err("request too large".into());
             }
-            self.write_all(&(payload.len() as u32).to_be_bytes())?;
-            self.write_all(&payload)?;
+            self.write_frame(payload)?;
             let mut prefix = [0u8; 4];
             self.read_exact(&mut prefix)?;
             let length = u32::from_be_bytes(prefix) as usize;
@@ -2115,7 +2218,7 @@ fn run() -> Result<(), String> {
     let command = args.first().map(String::as_str).unwrap_or("status");
     if command == "--help" || command == "-h" {
         println!(
-            "kvmctl [ports | status [COMx] | telemetry [COMx] | wifi [COMx] | wifi-test [COMx] | enroll [COMx] [takeover] | clients [COMx] | revoke [COMx] <fingerprint|all> | discover [COMx] | targets | target list | target save [COMx] <name> [IPv4] | target remove <name> | settings escape list|add <binding>|remove <binding>|reset | session <target> [IPv4] | signaling-test [COMx] [scenario [IPv4] | IPv4] | led [COMx] on|off <brightness> <RRGGBB> | transport-test [COMx] | flash [COMx] <firmware.bin> <backup.bin>]; escape default CTRL+SHIFT+F10; signaling-test takeover-request uses takeover identity; KVMCTL_LOG=debug enables diagnostics; log file defaults to %LOCALAPPDATA%\\kvmctl\\kvmctl.log"
+            "kvmctl [ports | status [COMx] | telemetry [COMx] | wifi [COMx] | wifi-test [COMx] | wired [COMx] | wired-test [COMx] | enroll [COMx] [takeover] | clients [COMx] | revoke [COMx] <fingerprint|all> | discover [COMx] | targets | target list | target save [COMx] <name> [IPv4] | target remove <name> | settings escape list|add <binding>|remove <binding>|reset | session <target> [IPv4] | signaling-test [COMx] [scenario [IPv4] | IPv4] | led [COMx] on|off <brightness> <RRGGBB> | transport-test [COMx] | flash [COMx] <firmware.bin> <backup.bin>]; `wired` is explicit direct USB HID mode; `session` keeps Wi-Fi mode; escape default CTRL+SHIFT+F10; KVMCTL_LOG=debug enables diagnostics; log file defaults to %LOCALAPPDATA%\\kvmctl\\kvmctl.log"
         );
         return Ok(());
     }
@@ -2165,6 +2268,8 @@ fn run() -> Result<(), String> {
             | "telemetry"
             | "wifi"
             | "wifi-test"
+            | "wired"
+            | "wired-test"
             | "enroll"
             | "recover"
             | "clients"
@@ -2193,6 +2298,49 @@ fn run() -> Result<(), String> {
     ) && !params.is_empty()
     {
         return Err("this command takes only an optional COM port".into());
+    }
+    if matches!(command, "wired" | "wired-test") && !params.is_empty() {
+        return Err("usage: kvmctl wired [COMx] | wired-test [COMx]".into());
+    }
+    if matches!(command, "wired" | "wired-test") {
+        let selected = select_port(&ports, requested_port)?;
+        if !selected.recognized {
+            println!(
+                "{} has not been identified as a kvmctl board.",
+                selected.label
+            );
+            print!("Confirm this is your flashed board before sending HID (yes/no): ");
+            io::stdout().flush().map_err(|error| error.to_string())?;
+            let mut answer = String::new();
+            io::stdin()
+                .read_line(&mut answer)
+                .map_err(|error| error.to_string())?;
+            if !answer.trim().eq_ignore_ascii_case("yes") {
+                return Err("device not confirmed; port was not opened".into());
+            }
+        }
+        let mut port = serial::Port::open(&selected.name)?;
+        let status = port.status()?;
+        serial::remember_board(&selected, &status.identity_fingerprint);
+        let credential = credentials::ClientCredential::load_existing(false).map_err(|error| {
+            format!(
+                "{error}; run `cargo run --locked -p kvmctl -- enroll {}` first",
+                selected.name
+            )
+        })?;
+        if !port.list_clients()?.contains(&credential.fingerprint) {
+            return Err(format!(
+                "this Windows user is not enrolled on the board; run `cargo run --locked -p kvmctl -- enroll {}` first",
+                selected.name
+            ));
+        }
+        println!(
+            "Opening explicit Wired mode on {} at {} baud; Wi-Fi session remains available.",
+            selected.name,
+            std::env::var("KVMCTL_USB_UART_BAUD").unwrap_or_else(|_| "115200".into())
+        );
+        return transport::run_wired_session(port, credential.fingerprint, command == "wired-test")
+            .map_err(|error| error.to_string());
     }
     if command == "enroll" && !params.is_empty() && params != ["takeover"] {
         return Err("usage: kvmctl enroll [COMx] [takeover]".into());

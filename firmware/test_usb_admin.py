@@ -71,6 +71,10 @@ int main(void)
     uint8_t revoke[36] = {0xa1, 0x00, 0x58, 0x20};
     check_command(revoke, sizeof(revoke), 0x64, REQUEST_SUPPORTED, 1, 0);
     check_command(revoke, sizeof(revoke) - 1, 0x64, REQUEST_INVALID, 1, 0);
+    uint8_t wired[54] = {0xa2, 0x00, 0x58, 0x20, 0x01, 0x50};
+    check_command(wired, sizeof(wired), 0x6c, REQUEST_SUPPORTED, 1, 0);
+    check_command(wired, sizeof(wired), 0x6d, REQUEST_SUPPORTED, 1, 0);
+    check_command(wired, sizeof(wired) - 1, 0x6c, REQUEST_INVALID, 1, 0);
     CHECK(REQUEST_INVALID, 0x62, 0xc0, 0x80);
     CHECK(REQUEST_INVALID, 0x63, 0xed, 0xa0, 0x80);
     CHECK(REQUEST_INVALID, 0x64, 0xf4, 0x90, 0x80, 0x80);

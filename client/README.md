@@ -17,6 +17,21 @@ CLI commands include `cargo run --locked -p kvmctl -- status [COMx]`,
 `cargo run --locked -p kvmctl -- led [COMx] on|off <brightness> <RRGGBB>`,
 and `cargo run --locked -p kvmctl -- ports`.
 
+USB administration defaults to 115200 baud. If the firmware was built with
+`CONFIG_KVMCTL_USB_UART_BAUD` set to a different rate, launch the CLI or tray
+from a PowerShell session with the matching `KVMCTL_USB_UART_BAUD` value.
+
+```powershell
+$env:KVMCTL_USB_UART_BAUD = '460800'
+cargo run --locked -p kvmctl -- status COM6
+```
+
+Direct wired HID is explicit: `wired [COMx]` opens live capture over UART0;
+`wired-test [COMx]` sends scripted keyboard, button, wheel, and motion reports
+with capture disabled. `session <target> [IPv4]` remains Wi-Fi/WebRTC mode.
+Wired mode owns the COM reader and writer, releases remote input on Escape, and
+starts disarmed after reconnect.
+
 ### M2.1 standalone CLI and saved target acceptance
 
 Run these commands from Windows PowerShell in workspace root. Replace

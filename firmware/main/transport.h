@@ -73,3 +73,13 @@ void transport_silence_logs(void);
 void transport_note_tls_rate_limited(void);
 void transport_clear_tls_diagnostic(void);
 void transport_get_lease_diagnostic(char *diagnostic, size_t capacity);
+
+/* UART wired HID uses the same authenticated envelope and lease machinery as Wi-Fi. */
+esp_err_t transport_wired_open_for_client(const uint8_t fingerprint[32],
+                                          const uint8_t session_id[16]);
+esp_err_t transport_wired_close_for_client(const uint8_t fingerprint[32],
+                                           const uint8_t session_id[16]);
+void transport_wired_abort(void);
+bool transport_wired_active(void);
+bool transport_wired_receive(const uint8_t *data, size_t length);
+bool transport_wired_pop_response(uint8_t *data, size_t capacity, size_t *length);

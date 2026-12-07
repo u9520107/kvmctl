@@ -1729,11 +1729,570 @@ impl SessionControl {
     }
 }
 
+struct WiredReader {
+    bytes: Vec<u8>,
+}
+
+impl WiredReader {
+    fn new() -> Self {
+        Self { bytes: Vec::new() }
+    }
+
+    fn take(&mut self) -> Result<Option<Vec<u8>>> {
+        loop {
+            let Some(position) = self
+                .bytes
+                .windows(4)
+                .position(|magic| magic == crate::WIRED_FRAME_MAGIC.to_be_bytes())
+            else {
+                if self.bytes.len() > 3 {
+                    let keep = self.bytes.split_off(self.bytes.len() - 3);
+                    self.bytes = keep;
+                }
+                return Ok(None);
+            };
+            if position != 0 {
+                self.bytes.drain(..position);
+            }
+            if self.bytes.len() < 6 {
+                return Ok(None);
+            }
+            let length = u16::from_be_bytes(self.bytes[4..6].try_into().unwrap()) as usize;
+            if !(1..=crate::hid_protocol::MAX_CONTROL).contains(&length) {
+                self.bytes.drain(..1);
+                continue;
+            }
+            let total = length + crate::WIRED_FRAME_OVERHEAD;
+            if self.bytes.len() < total {
+                return Ok(None);
+            }
+            let checksum = u32::from_be_bytes(self.bytes[6 + length..total].try_into().unwrap());
+            if checksum != crate::wired_checksum(&self.bytes[6..6 + length]) {
+                self.bytes.drain(..1);
+                continue;
+            }
+            return Ok(Some(
+                self.bytes.drain(..total).skip(6).take(length).collect(),
+            ));
+        }
+    }
+}
+
+fn wired_read_available(
+    port: &mut crate::serial::Port,
+    reader: &mut WiredReader,
+) -> Result<Vec<crate::hid_protocol::Envelope>> {
+    let mut chunk = [0u8; 512];
+    let count = port.read_chunk(&mut chunk).map_err(anyhow::Error::msg)?;
+    if count != 0 {
+        reader.bytes.extend_from_slice(&chunk[..count]);
+    }
+    let mut events = Vec::new();
+    while let Some(frame) = reader.take()? {
+        events.push(
+            crate::hid_protocol::decode(&frame)
+                .map_err(|error| anyhow::anyhow!("invalid wired HID response: {error:?}"))?,
+        );
+    }
+    Ok(events)
+}
+
+fn wired_read_one(
+    port: &mut crate::serial::Port,
+    reader: &mut WiredReader,
+    deadline: Instant,
+) -> Result<crate::hid_protocol::Envelope> {
+    loop {
+        if let Some(frame) = reader.take()? {
+            return crate::hid_protocol::decode(&frame)
+                .map_err(|error| anyhow::anyhow!("invalid wired HID response: {error:?}"));
+        }
+        ensure!(Instant::now() < deadline, "wired HID response timed out");
+        let _ = wired_read_available(port, reader)?;
+    }
+}
+
+fn wired_message_type(event: &crate::hid_protocol::Event) -> u64 {
+    use crate::hid_protocol::*;
+    match event {
+        Event::LeaseRequest { .. } => LEASE_REQUEST,
+        Event::TakeoverRequest { .. } => TAKEOVER_REQUEST,
+        Event::TakeoverResponse { .. } => TAKEOVER_RESPONSE,
+        Event::LeaseState { .. } => LEASE_STATE,
+        Event::Heartbeat => HEARTBEAT,
+        Event::TakeoverNotice { .. } => TAKEOVER_NOTICE,
+        Event::Error { .. } => ERROR,
+        Event::LeaseRelease => LEASE_RELEASE,
+        Event::HidBenchArm => HID_BENCH_ARM,
+        Event::LiveInputArm => LIVE_INPUT_ARM,
+        Event::LiveInputDisarm => LIVE_INPUT_DISARM,
+        Event::KeyboardState { .. } => KEYBOARD_STATE,
+        Event::MouseButtons { .. } => MOUSE_BUTTONS,
+        Event::Wheel { .. } => WHEEL,
+        Event::Motion { .. } => MOTION,
+    }
+}
+
+fn send_wired_event(
+    port: &mut crate::serial::Port,
+    session_id: [u8; 16],
+    epoch: u32,
+    sequence: &mut u64,
+    event: crate::hid_protocol::Event,
+) -> Result<u64> {
+    let sent = *sequence;
+    *sequence = sequence
+        .checked_add(1)
+        .context("wired HID sequence exhausted")?;
+    let envelope = crate::hid_protocol::Envelope {
+        message_type: wired_message_type(&event),
+        session_id,
+        lease_epoch: epoch,
+        sequence: sent,
+        event,
+    };
+    let encoded = crate::hid_protocol::encode(&envelope);
+    port.write_wired_frame(&encoded)
+        .map_err(anyhow::Error::msg)?;
+    Ok(sent)
+}
+
+fn wired_wait_for_request(
+    port: &mut crate::serial::Port,
+    reader: &mut WiredReader,
+    session_id: [u8; 16],
+    request_sequence: Option<u64>,
+    release: bool,
+    deadline: Instant,
+) -> Result<u32> {
+    loop {
+        let response = wired_read_one(port, reader, deadline)?;
+        ensure!(
+            response.session_id == session_id,
+            "wired response session mismatch"
+        );
+        match response.event {
+            crate::hid_protocol::Event::LeaseState {
+                owner,
+                state,
+                request_sequence: response_sequence,
+            } if response_sequence == request_sequence
+                && ((release && owner.is_none() && state == 0)
+                    || (!release && owner.is_some() && matches!(state, 1 | 2))) =>
+            {
+                return Ok(response.lease_epoch);
+            }
+            crate::hid_protocol::Event::Error {
+                code,
+                request_sequence: Some(sequence),
+            } if Some(sequence) == request_sequence => bail!("wired HID request rejected: {code}"),
+            crate::hid_protocol::Event::Error { code, .. } => {
+                bail!("wired HID request rejected: {code}")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_wired_script(
+    port: &mut crate::serial::Port,
+    fingerprint: [u8; 32],
+    session_id: [u8; 16],
+    epoch: u32,
+    reader: &mut WiredReader,
+) -> Result<()> {
+    let mut control_sequence = 1;
+    let mut input_sequence = INPUT_SEQUENCE_BASE;
+    let mut motion_sequence = 0;
+    let _arm = send_wired_event(
+        port,
+        session_id,
+        epoch,
+        &mut control_sequence,
+        crate::hid_protocol::Event::HidBenchArm,
+    )?;
+    let epoch = wired_wait_for_request(
+        port,
+        reader,
+        session_id,
+        None,
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    let events = [
+        crate::hid_protocol::Event::KeyboardState {
+            modifiers: 2,
+            keys: vec![(7, 4)],
+        },
+        crate::hid_protocol::Event::MouseButtons { mask: 1 },
+        crate::hid_protocol::Event::Wheel {
+            vertical: 1,
+            horizontal: 0,
+        },
+    ];
+    for event in events {
+        let sequence = send_wired_event(port, session_id, epoch, &mut input_sequence, event)?;
+        let _ = wired_wait_for_request(
+            port,
+            reader,
+            session_id,
+            Some(sequence),
+            false,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+    }
+    let motion = send_wired_event(
+        port,
+        session_id,
+        epoch,
+        &mut motion_sequence,
+        crate::hid_protocol::Event::Motion { dx: 5, dy: -3 },
+    )?;
+    let _ = wired_wait_for_request(
+        port,
+        reader,
+        session_id,
+        Some(motion),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    let disarm = send_wired_event(
+        port,
+        session_id,
+        epoch,
+        &mut control_sequence,
+        crate::hid_protocol::Event::LiveInputDisarm,
+    )?;
+    let _ = wired_wait_for_request(
+        port,
+        reader,
+        session_id,
+        Some(disarm),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    let _release = send_wired_event(
+        port,
+        session_id,
+        epoch,
+        &mut control_sequence,
+        crate::hid_protocol::Event::LeaseRelease,
+    )?;
+    let _ = wired_wait_for_request(
+        port,
+        reader,
+        session_id,
+        None,
+        true,
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    println!(
+        "Wired scripted HID sent: keyboard, mouse button, wheel, motion; client={}",
+        crate::hex(&fingerprint[..4])
+    );
+    Ok(())
+}
+
+pub(crate) fn run_wired_session(
+    mut port: crate::serial::Port,
+    fingerprint: [u8; 32],
+    scripted: bool,
+) -> Result<()> {
+    let session_id = crate::random_id().map_err(anyhow::Error::msg)?;
+    port.wired_open(&fingerprint, &session_id)
+        .map_err(anyhow::Error::msg)?;
+    port.set_read_timeout_ms(10).map_err(anyhow::Error::msg)?;
+    let mut reader = WiredReader::new();
+    let mut control_sequence = 0;
+    let _lease_request = send_wired_event(
+        &mut port,
+        session_id,
+        0,
+        &mut control_sequence,
+        crate::hid_protocol::Event::LeaseRequest {
+            heartbeat_ack_supported: true,
+        },
+    )?;
+    let epoch = wired_wait_for_request(
+        &mut port,
+        &mut reader,
+        session_id,
+        None,
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    if scripted {
+        let result = run_wired_script(&mut port, fingerprint, session_id, epoch, &mut reader);
+        let _ = port.wired_close(&fingerprint, &session_id);
+        return result;
+    }
+
+    let control = SessionControl::new_live(SessionMode::Cli)?;
+    control.input_ready(epoch)?;
+    eprintln!(
+        "Wired session ready; press configured escape shortcut to arm, then again to release."
+    );
+    let mut input_sequence = INPUT_SEQUENCE_BASE;
+    let mut motion_sequence = 0;
+    let mut heartbeat_due = Instant::now();
+    let mut heartbeat_pending: Option<(u64, Instant)> = None;
+    let mut arm: Option<(u64, bool, bool)> = None;
+    let mut disarm = None;
+    let mut report = None;
+    let mut rearm = false;
+    let mut remote = false;
+    let mut motion = (0, 0);
+    let mut last_motion = Instant::now();
+    let result = (|| -> Result<()> {
+        loop {
+            control.check_input_health()?;
+            for response in wired_read_available(&mut port, &mut reader)? {
+                ensure!(
+                    response.session_id == session_id,
+                    "wired response session mismatch"
+                );
+                match response.event {
+                    crate::hid_protocol::Event::LeaseState {
+                        owner,
+                        state,
+                        request_sequence,
+                    } => {
+                        if owner != Some(fingerprint) {
+                            control.input_set_local()?;
+                            bail!("wired lease owner changed (epoch {})", response.lease_epoch);
+                        }
+                        if let Some(sequence) = request_sequence {
+                            if arm.is_some_and(|(sent, _, _)| sent == sequence) {
+                                if let Some((_, acknowledged, _)) = arm.as_mut() {
+                                    *acknowledged = true;
+                                }
+                            }
+                            if report == Some(sequence) {
+                                report = None;
+                            }
+                            if disarm == Some(sequence) {
+                                disarm = None;
+                                remote = false;
+                            }
+                            if heartbeat_pending.is_some_and(|(sent, _)| sent == sequence) {
+                                heartbeat_pending = None;
+                            }
+                        }
+                        if state == 0 {
+                            bail!("wired lease expired");
+                        }
+                    }
+                    crate::hid_protocol::Event::Error {
+                        code,
+                        request_sequence,
+                    } => {
+                        if arm.is_some_and(|(sent, _, _)| Some(sent) == request_sequence) {
+                            arm = None;
+                        } else if report == request_sequence {
+                            bail!("wired HID report rejected: {code}");
+                        } else if disarm == request_sequence {
+                            disarm = None;
+                            remote = false;
+                        } else {
+                            bail!("wired HID error: {code}");
+                        }
+                    }
+                    crate::hid_protocol::Event::TakeoverNotice { request_id, .. } => {
+                        let _ = send_wired_event(
+                            &mut port,
+                            session_id,
+                            epoch,
+                            &mut control_sequence,
+                            crate::hid_protocol::Event::TakeoverResponse {
+                                request_id,
+                                accepted: false,
+                            },
+                        )?;
+                        rearm = false;
+                    }
+                    _ => {}
+                }
+            }
+
+            if control.is_cancelled() {
+                if remote || arm.is_some() {
+                    let sent = send_wired_event(
+                        &mut port,
+                        session_id,
+                        epoch,
+                        &mut control_sequence,
+                        crate::hid_protocol::Event::LiveInputDisarm,
+                    )?;
+                    disarm = Some(sent);
+                    control.input_set_local()?;
+                    remote = false;
+                    let _ = wired_wait_for_request(
+                        &mut port,
+                        &mut reader,
+                        session_id,
+                        Some(sent),
+                        false,
+                        Instant::now() + Duration::from_secs(2),
+                    );
+                }
+                let _sent = send_wired_event(
+                    &mut port,
+                    session_id,
+                    epoch,
+                    &mut control_sequence,
+                    crate::hid_protocol::Event::LeaseRelease,
+                )?;
+                let _ = wired_wait_for_request(
+                    &mut port,
+                    &mut reader,
+                    session_id,
+                    None,
+                    true,
+                    Instant::now() + Duration::from_secs(2),
+                );
+                break;
+            }
+            let now = Instant::now();
+            if heartbeat_pending
+                .is_some_and(|(_, sent)| now.duration_since(sent) >= HEARTBEAT_INTERVAL)
+            {
+                bail!("wired heartbeat response timed out");
+            }
+            if heartbeat_pending.is_none() && now >= heartbeat_due {
+                let sent = send_wired_event(
+                    &mut port,
+                    session_id,
+                    epoch,
+                    &mut control_sequence,
+                    crate::hid_protocol::Event::Heartbeat,
+                )?;
+                heartbeat_pending = Some((sent, now));
+                heartbeat_due = now + HEARTBEAT_INTERVAL;
+            }
+            if control.take_escape() {
+                if remote || arm.is_some() || disarm.is_some() {
+                    if disarm.is_none() {
+                        let sent = send_wired_event(
+                            &mut port,
+                            session_id,
+                            epoch,
+                            &mut control_sequence,
+                            crate::hid_protocol::Event::LiveInputDisarm,
+                        )?;
+                        disarm = Some(sent);
+                    }
+                    control.input_set_local()?;
+                    remote = false;
+                    if control.input_mode() == Some(SessionMode::Cli) {
+                        control.cancel();
+                    }
+                } else {
+                    rearm = true;
+                }
+            }
+            if rearm && arm.is_none() && disarm.is_none() {
+                let sent = send_wired_event(
+                    &mut port,
+                    session_id,
+                    epoch,
+                    &mut control_sequence,
+                    crate::hid_protocol::Event::LiveInputArm,
+                )?;
+                arm = Some((sent, false, false));
+                rearm = false;
+            }
+            if let Some((attempt, acknowledged, handoff_requested)) = arm.as_mut() {
+                if *acknowledged && !*handoff_requested {
+                    control.request_remote(*attempt)?;
+                    *handoff_requested = true;
+                }
+            }
+            if arm.is_some() || remote {
+                for _ in 0..8 {
+                    let Some(event) = control.next_input_event()? else {
+                        break;
+                    };
+                    match event {
+                        crate::input_capture::InputEvent::RemoteReady(attempt)
+                            if arm.is_some_and(|(sent, acknowledged, handoff_requested)| {
+                                sent == attempt && acknowledged && handoff_requested
+                            }) =>
+                        {
+                            arm = None;
+                            control.confirm_remote(epoch);
+                            remote = true;
+                        }
+                        crate::input_capture::InputEvent::Motion { dx, dy } => {
+                            motion.0 += dx;
+                            motion.1 += dy;
+                        }
+                        event => {
+                            if remote && report.is_none() {
+                                if let Some(event) = control.input_update(event) {
+                                    let sent = send_wired_event(
+                                        &mut port,
+                                        session_id,
+                                        epoch,
+                                        &mut input_sequence,
+                                        event,
+                                    )?;
+                                    report = Some(sent);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if remote
+                && report.is_none()
+                && motion != (0, 0)
+                && last_motion.elapsed() >= control.input_motion_interval()
+            {
+                let (dx, dy) = take_motion_chunk(&mut motion);
+                let _ = send_wired_event(
+                    &mut port,
+                    session_id,
+                    epoch,
+                    &mut motion_sequence,
+                    crate::hid_protocol::Event::Motion { dx, dy },
+                )?;
+                last_motion = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    })();
+    control.input_fail_closed();
+    let _ = port.wired_close(&fingerprint, &session_id);
+    result
+}
+
 enum SessionExit {
     Disconnected,
     Lost(String),
     Unavailable(String),
     OwnershipLost(String),
+}
+
+fn retryable_initial_connection_error(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    [
+        "cannot connect to discovered wss endpoint",
+        "wss upgrade failed",
+        "timed out",
+        "connection reset",
+        "connection refused",
+        "connection forcibly closed",
+        "network is unreachable",
+        "no route to host",
+        "broken pipe",
+        "endpoint rejected signaling: busy",
+        "datachannel closed before open",
+        "peer connection failed before datachannel open",
+    ]
+    .iter()
+    .any(|needle| reason.contains(needle))
 }
 
 fn session_error_exit(code: &str, response_epoch: u32) -> SessionExit {
@@ -1921,10 +2480,17 @@ where
                     );
                     continue;
                 }
-                on_event(SessionEvent::Unavailable {
-                    reason: reason.clone(),
-                });
-                return Err(anyhow::anyhow!(reason));
+                if retryable_initial_connection_error(&reason) {
+                    recovery_started = Some(Instant::now());
+                    on_event(SessionEvent::Notice(format!(
+                        "Initial connection failed; retrying: {reason}"
+                    )));
+                } else {
+                    on_event(SessionEvent::Unavailable {
+                        reason: reason.clone(),
+                    });
+                    return Err(anyhow::anyhow!(reason));
+                }
             }
             SessionExit::Unavailable(reason) => {
                 on_event(SessionEvent::Notice(format!(
@@ -5476,6 +6042,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wired_framer_handles_partial_and_concatenated_frames() {
+        let mut reader = WiredReader::new();
+        let first = vec![1u8, 2, 3];
+        let second = vec![4u8, 5];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&crate::WIRED_FRAME_MAGIC.to_be_bytes());
+        bytes.extend_from_slice(&(first.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&first);
+        bytes.extend_from_slice(&crate::wired_checksum(&first).to_be_bytes());
+        bytes.extend_from_slice(&crate::WIRED_FRAME_MAGIC.to_be_bytes());
+        bytes.extend_from_slice(&(second.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&second);
+        bytes.extend_from_slice(&crate::wired_checksum(&second).to_be_bytes());
+        reader.bytes.extend_from_slice(&bytes[..7]);
+        assert!(reader.take().unwrap().is_none());
+        reader.bytes.extend_from_slice(&bytes[7..]);
+        assert_eq!(reader.take().unwrap(), Some(first));
+        assert_eq!(reader.take().unwrap(), Some(second));
+    }
+
+    #[test]
+    fn wired_framer_recovers_from_unbounded_length() {
+        let payload = vec![9u8, 8, 7];
+        let valid = [
+            crate::WIRED_FRAME_MAGIC.to_be_bytes().as_slice(),
+            &(payload.len() as u16).to_be_bytes(),
+            payload.as_slice(),
+            &crate::wired_checksum(&payload).to_be_bytes(),
+        ]
+        .concat();
+        let mut reader = WiredReader {
+            bytes: [
+                crate::WIRED_FRAME_MAGIC.to_be_bytes().as_slice(),
+                &(crate::hid_protocol::MAX_CONTROL as u16 + 1).to_be_bytes(),
+                valid.as_slice(),
+            ]
+            .concat(),
+        };
+        assert_eq!(reader.take().unwrap(), Some(payload));
+    }
+
+    #[test]
     fn pending_input_arm_leaves_heartbeat_and_takeover_to_the_session() {
         let fingerprint = [7; 32];
         let epoch = 4;
@@ -5785,6 +6393,22 @@ mod tests {
         assert!(matches!(
             session_error_exit("stale_epoch", 7),
             SessionExit::OwnershipLost(reason) if reason.contains("stale_epoch")
+        ));
+    }
+
+    #[test]
+    fn initial_network_failures_retry_but_auth_failures_do_not() {
+        assert!(retryable_initial_connection_error(
+            "cannot connect to discovered WSS endpoint: connection refused"
+        ));
+        assert!(retryable_initial_connection_error(
+            "endpoint rejected signaling: busy"
+        ));
+        assert!(!retryable_initial_connection_error(
+            "endpoint rejected signaling: unauthorized"
+        ));
+        assert!(!retryable_initial_connection_error(
+            "WSS challenge identity does not match USB status"
         ));
     }
 

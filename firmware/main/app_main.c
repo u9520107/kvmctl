@@ -21,7 +21,7 @@
 static const char *TAG = "kvmctl";
 
 #if CONFIG_ESP_CONSOLE_UART_NUM != 0 || CONFIG_ESP_CONSOLE_UART_BAUDRATE != 115200
-#error "The product USB administration link requires UART0 at 115200 baud"
+#error "The startup console requires UART0 at 115200 baud"
 #endif
 
 static void validate_board_resources(void)
@@ -55,8 +55,8 @@ static void validate_board_resources(void)
     }
     esp_partition_iterator_release(it);
 
-    ESP_LOGI(TAG, "Board resources: flash=%u PSRAM=%u UART0=115200",
-             (unsigned)flash_bytes, (unsigned)psram_bytes);
+    ESP_LOGI(TAG, "Board resources: flash=%u PSRAM=%u USB-UART baud=%d",
+             (unsigned)flash_bytes, (unsigned)psram_bytes, CONFIG_KVMCTL_USB_UART_BAUD);
 }
 
 void app_main(void)

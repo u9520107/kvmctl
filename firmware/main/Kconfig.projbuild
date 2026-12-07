@@ -1,5 +1,14 @@
 menu "kvmctl hardware profile"
 
+config KVMCTL_USB_UART_BAUD
+    int "USB-UART application baud rate"
+    range 57600 2000000
+    default 115200
+    help
+        UART0 rate after the application starts. Set KVMCTL_USB_UART_BAUD
+        on the Windows client to the same value. Boot and flashing use
+        their own baud settings.
+
 choice KVMCTL_RGB_LED_PROFILE
     prompt "Onboard addressable RGB LED"
     default KVMCTL_RGB_LED_GPIO48

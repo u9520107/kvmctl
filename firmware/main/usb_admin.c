@@ -9,7 +9,9 @@
 #include "freertos/task.h"
 #include "led_control.h"
 #include "transport.h"
+#include "hid_protocol.h"
 #include "mbedtls/platform_util.h"
+#include "sdkconfig.h"
 #include "wifi_setup.h"
 #include <stdbool.h>
 #include <string.h>
@@ -30,6 +32,11 @@
 #define ADMIN_TRANSPORT_STATUS 0x69
 #define ADMIN_WIFI_QUALITY 0x6a
 #define ADMIN_TRANSPORT_DIAGNOSTIC 0x6b
+#define ADMIN_WIRED_OPEN 0x6c
+#define ADMIN_WIRED_CLOSE 0x6d
+#define WIRED_FRAME_MAGIC 0x4b564d57u
+#define WIRED_MAX_PAYLOAD KVMCTL_HID_MAX_CONTROL
+#define WIRED_FRAME_OVERHEAD 10u
 
 typedef struct {
     const uint8_t *data;
@@ -51,6 +58,7 @@ typedef struct {
     uint8_t led_rgb[3];
     uint8_t client_spki[CLIENT_AUTH_SPKI_BYTES];
     uint8_t client_fingerprint[CLIENT_AUTH_FINGERPRINT_BYTES];
+    uint8_t wired_session_id[16];
     const uint8_t *offer;
     size_t offer_len;
 } admin_request_t;
@@ -59,6 +67,8 @@ static uint8_t s_request[ADMIN_MAX_PAYLOAD];
 static uint8_t s_response[ADMIN_MAX_PAYLOAD];
 static uint8_t s_spki[DEVICE_IDENTITY_SPKI_MAX];
 static uint8_t s_transport_answer[ADMIN_MAX_PAYLOAD];
+static uint8_t s_serial_stream[ADMIN_MAX_PAYLOAD + WIRED_FRAME_OVERHEAD];
+static size_t s_serial_stream_len;
 
 void usb_admin_silence_logs(void)
 {
@@ -266,6 +276,20 @@ static request_decode_result_t decode_request(const uint8_t *data, size_t len,
     }
     if (request->command == ADMIN_TRANSPORT_DIAGNOSTIC) {
         return read_map(&r, 0) && r.pos == r.len ? REQUEST_SUPPORTED : REQUEST_INVALID;
+    }
+    if (request->command == ADMIN_WIRED_OPEN) {
+        return read_map(&r, 2) && read_expected_uint(&r, 0) &&
+               read_bytes(&r, request->client_fingerprint, sizeof(request->client_fingerprint)) &&
+               read_expected_uint(&r, 1) &&
+               read_bytes(&r, request->wired_session_id, sizeof(request->wired_session_id)) &&
+               r.pos == r.len ? REQUEST_SUPPORTED : REQUEST_INVALID;
+    }
+    if (request->command == ADMIN_WIRED_CLOSE) {
+        return read_map(&r, 2) && read_expected_uint(&r, 0) &&
+               read_bytes(&r, request->client_fingerprint, sizeof(request->client_fingerprint)) &&
+               read_expected_uint(&r, 1) &&
+               read_bytes(&r, request->wired_session_id, sizeof(request->wired_session_id)) &&
+               r.pos == r.len ? REQUEST_SUPPORTED : REQUEST_INVALID;
     }
     if (request->command == ADMIN_WIFI_QUALITY) {
         return read_map(&r, 0) && r.pos == r.len ? REQUEST_SUPPORTED : REQUEST_INVALID;
@@ -542,6 +566,18 @@ static size_t dispatch_request(admin_request_t *request)
     }
     if (request->command == ADMIN_TRANSPORT_STATUS) return encode_transport_status_response(request);
     if (request->command == ADMIN_TRANSPORT_DIAGNOSTIC) return encode_transport_diagnostic_response(request);
+    if (request->command == ADMIN_WIRED_OPEN) {
+        esp_err_t err = transport_wired_open_for_client(request->client_fingerprint,
+                                                        request->wired_session_id);
+        mbedtls_platform_zeroize(request->client_fingerprint, sizeof(request->client_fingerprint));
+        return err == ESP_OK ? encode_empty_result(request) : encode_error(request, 3);
+    }
+    if (request->command == ADMIN_WIRED_CLOSE) {
+        esp_err_t err = transport_wired_close_for_client(request->client_fingerprint,
+                                                         request->wired_session_id);
+        mbedtls_platform_zeroize(request->client_fingerprint, sizeof(request->client_fingerprint));
+        return err == ESP_OK ? encode_empty_result(request) : encode_error(request, 6);
+    }
     if (request->command == ADMIN_WIFI_QUALITY) return encode_wifi_quality_response(request);
     return encode_error(request, 7);
 }
@@ -554,44 +590,129 @@ static bool write_frame(const uint8_t *payload, size_t len)
            uart_wait_tx_done(ADMIN_UART, pdMS_TO_TICKS(1000)) == ESP_OK;
 }
 
-static bool read_exact(uint8_t *out, size_t len)
+static uint32_t wired_checksum(const uint8_t *data, size_t len)
 {
-    size_t pos = 0;
-    while (pos < len) {
-        int read = uart_read_bytes(ADMIN_UART, out + pos, len - pos, pdMS_TO_TICKS(1000));
-        if (read <= 0) return false;
-        pos += (size_t)read;
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < len; ++i) hash = (hash ^ data[i]) * 16777619u;
+    return hash;
+}
+
+static bool write_wired_frame(const uint8_t *payload, size_t len)
+{
+    if (!payload || len == 0 || len > WIRED_MAX_PAYLOAD) return false;
+    uint8_t frame[WIRED_MAX_PAYLOAD + WIRED_FRAME_OVERHEAD];
+    frame[0] = (uint8_t)(WIRED_FRAME_MAGIC >> 24);
+    frame[1] = (uint8_t)(WIRED_FRAME_MAGIC >> 16);
+    frame[2] = (uint8_t)(WIRED_FRAME_MAGIC >> 8);
+    frame[3] = (uint8_t)WIRED_FRAME_MAGIC;
+    frame[4] = (uint8_t)(len >> 8);
+    frame[5] = (uint8_t)len;
+    memcpy(frame + 6, payload, len);
+    uint32_t checksum = wired_checksum(payload, len);
+    frame[6 + len] = (uint8_t)(checksum >> 24);
+    frame[7 + len] = (uint8_t)(checksum >> 16);
+    frame[8 + len] = (uint8_t)(checksum >> 8);
+    frame[9 + len] = (uint8_t)checksum;
+    return uart_write_bytes(ADMIN_UART, frame, len + WIRED_FRAME_OVERHEAD) ==
+               (int)(len + WIRED_FRAME_OVERHEAD) &&
+           uart_wait_tx_done(ADMIN_UART, pdMS_TO_TICKS(1000)) == ESP_OK;
+}
+
+static void discard_serial_prefix(size_t count)
+{
+    if (count >= s_serial_stream_len) {
+        s_serial_stream_len = 0;
+        return;
     }
-    return true;
+    memmove(s_serial_stream, s_serial_stream + count, s_serial_stream_len - count);
+    s_serial_stream_len -= count;
+}
+
+static bool read_serial_frame(uint8_t *out, size_t capacity, size_t *length, bool *wired)
+{
+    for (;;) {
+        if (s_serial_stream_len >= 4 &&
+            s_serial_stream[0] == (uint8_t)(WIRED_FRAME_MAGIC >> 24) &&
+            s_serial_stream[1] == (uint8_t)(WIRED_FRAME_MAGIC >> 16) &&
+            s_serial_stream[2] == (uint8_t)(WIRED_FRAME_MAGIC >> 8) &&
+            s_serial_stream[3] == (uint8_t)WIRED_FRAME_MAGIC) {
+            if (s_serial_stream_len < WIRED_FRAME_OVERHEAD) goto read_more;
+            size_t frame_len = ((size_t)s_serial_stream[4] << 8) | s_serial_stream[5];
+            if (frame_len == 0 || frame_len > WIRED_MAX_PAYLOAD) {
+                discard_serial_prefix(1);
+                continue;
+            }
+            size_t total = frame_len + WIRED_FRAME_OVERHEAD;
+            if (s_serial_stream_len < total) goto read_more;
+            uint32_t expected = wired_checksum(s_serial_stream + 6, frame_len);
+            uint32_t received = ((uint32_t)s_serial_stream[6 + frame_len] << 24) |
+                                ((uint32_t)s_serial_stream[7 + frame_len] << 16) |
+                                ((uint32_t)s_serial_stream[8 + frame_len] << 8) |
+                                s_serial_stream[9 + frame_len];
+            if (expected != received) {
+                discard_serial_prefix(1);
+                continue;
+            }
+            memcpy(out, s_serial_stream + 6, frame_len);
+            discard_serial_prefix(total);
+            *length = frame_len;
+            *wired = true;
+            return true;
+        }
+        if (s_serial_stream_len >= 4) {
+            size_t frame_len = ((size_t)s_serial_stream[0] << 24) |
+                               ((size_t)s_serial_stream[1] << 16) |
+                               ((size_t)s_serial_stream[2] << 8) |
+                               s_serial_stream[3];
+            if (frame_len == 0 || frame_len > capacity) {
+                discard_serial_prefix(1);
+                continue;
+            }
+            if (s_serial_stream_len >= frame_len + 4) {
+                memcpy(out, s_serial_stream + 4, frame_len);
+                discard_serial_prefix(frame_len + 4);
+                *length = frame_len;
+                *wired = false;
+                return true;
+            }
+        }
+read_more:
+        if (s_serial_stream_len == sizeof(s_serial_stream)) {
+            discard_serial_prefix(1);
+            continue;
+        }
+        int read = uart_read_bytes(ADMIN_UART, s_serial_stream + s_serial_stream_len,
+                                   sizeof(s_serial_stream) - s_serial_stream_len,
+                                   pdMS_TO_TICKS(1000));
+        if (read <= 0) return false;
+        s_serial_stream_len += (size_t)read;
+    }
 }
 
 static void admin_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        uint8_t prefix[4];
-        if (!read_exact(prefix, sizeof(prefix))) {
-            uart_flush_input(ADMIN_UART);
-            continue;
-        }
-        size_t len = ((size_t)prefix[0] << 24) | ((size_t)prefix[1] << 16) |
-                     ((size_t)prefix[2] << 8) | prefix[3];
-        if (len == 0 || len > sizeof(s_request)) {
-            uart_flush_input(ADMIN_UART);
-            continue;
-        }
-        if (!read_exact(s_request, len)) {
-            uart_flush_input(ADMIN_UART);
-            mbedtls_platform_zeroize(s_request, sizeof(s_request));
-            continue;
-        }
+        size_t len = 0;
+        bool wired_frame = false;
+        if (!read_serial_frame(s_request, sizeof(s_request), &len, &wired_frame)) continue;
         admin_request_t request = {0};
         request_decode_result_t decoded = decode_request(s_request, len, &request);
-        if (decoded != REQUEST_INVALID) {
+        if (!wired_frame && decoded != REQUEST_INVALID) {
             size_t response_len = decoded == REQUEST_UNSUPPORTED_VERSION
                 ? encode_error(&request, 4)
                 : dispatch_request(&request);
             if (response_len != 0) write_frame(s_response, response_len);
+        } else if (transport_wired_active()) {
+            if (!transport_wired_receive(s_request, len)) {
+                transport_wired_abort();
+            }
+        }
+        uint8_t wired_response[KVMCTL_HID_MAX_CONTROL];
+        size_t wired_response_len;
+        while (transport_wired_pop_response(wired_response, sizeof(wired_response),
+                                            &wired_response_len)) {
+            if (!write_wired_frame(wired_response, wired_response_len)) break;
         }
         mbedtls_platform_zeroize(request.passphrase, sizeof(request.passphrase));
         mbedtls_platform_zeroize(s_request, len);
@@ -602,8 +723,14 @@ esp_err_t usb_admin_start(void)
 {
     esp_err_t err = uart_driver_install(ADMIN_UART, 4096, 4096, 0, NULL, 0);
     if (err != ESP_OK) return err;
+    err = uart_set_baudrate(ADMIN_UART, CONFIG_KVMCTL_USB_UART_BAUD);
+    if (err != ESP_OK) {
+        uart_driver_delete(ADMIN_UART);
+        return err;
+    }
     usb_admin_silence_logs();
     if (xTaskCreate(admin_task, "usb_admin", 6144, NULL, 5, NULL) != pdPASS) {
+        uart_driver_delete(ADMIN_UART);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
