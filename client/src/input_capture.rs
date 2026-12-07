@@ -16,12 +16,10 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, HC_ACTION, HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    PostThreadMessageW, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_BORDER, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HC_ACTION, HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 const STOP: u32 = WM_APP + 20;
@@ -30,8 +28,6 @@ const LLKHF_EXTENDED: u32 = 0x01;
 const LLKHF_UP: u32 = 0x80;
 const WHEEL_DELTA: i32 = 120;
 const EVENT_CAPACITY: usize = 256;
-const CAPTURE_SURFACE_WIDTH: i32 = 300;
-const CAPTURE_SURFACE_HEIGHT: i32 = 32;
 
 // Current backend routes focused-session input through the client. Raw Input
 // observers in other processes may still see the same physical reports.
@@ -371,19 +367,6 @@ fn capture_thread(
             return Ok(());
         }
     };
-    let surface = match capture_surface_window() {
-        Ok(surface) => surface,
-        Err(error) => {
-            unsafe {
-                UnhookWindowsHookEx(keyboard);
-                UnhookWindowsHookEx(mouse);
-                DestroyWindow(window);
-            }
-            *state.lock().unwrap() = None;
-            let _ = ready.send(Err(error));
-            return Ok(());
-        }
-    };
     let thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let _ = with_state(|state| {
         for key in 1..=254 {
@@ -438,10 +421,6 @@ fn capture_thread(
         // Run outside the low-level callback so the last locally owned
         // release has already been returned to Windows.
         let _ = with_state(HookState::complete_handoff);
-        let remote = with_state(|state| state.remote).unwrap_or(false);
-        unsafe {
-            ShowWindow(surface, if remote { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
         let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
         if result <= 0 || message.message == STOP {
             break;
@@ -463,39 +442,9 @@ fn capture_thread(
         UnhookWindowsHookEx(keyboard);
         UnhookWindowsHookEx(mouse);
         DestroyWindow(window);
-        DestroyWindow(surface);
     }
     *state.lock().unwrap() = None;
     Ok(())
-}
-
-fn capture_surface_window() -> Result<HWND, String> {
-    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let window = unsafe {
-        CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            windows_sys::core::w!("STATIC"),
-            windows_sys::core::w!(
-                "kvmctl: remote input active | configured escape shortcut to release"
-            ),
-            WS_POPUP | WS_BORDER,
-            width.saturating_sub(CAPTURE_SURFACE_WIDTH + 20),
-            20,
-            CAPTURE_SURFACE_WIDTH,
-            CAPTURE_SURFACE_HEIGHT,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        )
-    };
-    if window.is_null() {
-        return Err(format!(
-            "create capture status window: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    Ok(window)
 }
 
 fn async_key_down(virtual_key: u32) -> bool {

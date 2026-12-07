@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+### Removed
+
+- Removed the persistent top-right indicator during remote input routing. Brief tray notices still show when input switches between local and remote.
+
 ## 0.2.0
 
 ### Added
