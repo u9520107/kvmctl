@@ -1822,6 +1822,7 @@ fn wired_read_one(
             reader.pending.extend(events);
             return Ok(response);
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -2067,7 +2068,8 @@ fn run_wired_session_inner(
         return Err(error);
     }
     let setup = (|| -> Result<(WiredReader, u64, u32)> {
-        port.set_read_timeout_ms(10).map_err(anyhow::Error::msg)?;
+        // Keep live input responsive while still polling serial responses each loop.
+        port.set_read_timeout_ms(0).map_err(anyhow::Error::msg)?;
         let mut reader = WiredReader::new();
         let mut control_sequence = 0;
         let _lease_request = send_wired_event(
@@ -2295,6 +2297,12 @@ fn run_wired_session_inner(
             }
             if arm.is_some() || remote {
                 for _ in 0..8 {
+                    // Do not dequeue state changes while the firmware is still
+                    // applying the previous report; those events must survive
+                    // the one-report-in-flight safety gate.
+                    if report.is_some() {
+                        break;
+                    }
                     let Some(event) = control.next_input_event()? else {
                         break;
                     };

@@ -1340,7 +1340,8 @@ mod serial {
     impl Port {
         pub(crate) fn set_read_timeout_ms(&mut self, read_timeout_ms: u32) -> Result<(), String> {
             let timeouts = COMMTIMEOUTS {
-                ReadIntervalTimeout: 10,
+                // Zero means poll: return immediately with bytes already buffered.
+                ReadIntervalTimeout: if read_timeout_ms == 0 { u32::MAX } else { 10 },
                 ReadTotalTimeoutMultiplier: 0,
                 ReadTotalTimeoutConstant: read_timeout_ms,
                 WriteTotalTimeoutMultiplier: 10,
@@ -1673,6 +1674,7 @@ mod serial {
             if payload.len() > MAX_FRAME {
                 return Err("request too large".into());
             }
+            self.set_read_timeout_ms(SERIAL_READ_TIMEOUT_MS)?;
             self.write_frame(payload)?;
             loop {
                 let mut prefix = [0u8; 4];
@@ -2265,11 +2267,6 @@ fn run_target_command(args: &[String]) -> Result<(), String> {
         let mut port = serial::Port::open(&selected.name)?;
         let status = port.status()?;
         serial::remember_board(&selected, &status.identity_fingerprint);
-        println!(
-            "Opening explicit Wired mode on {} at {} baud; Wi-Fi session remains available.",
-            selected.name,
-            port.baud()
-        );
         let credential = credentials::ClientCredential::load_existing(false).map_err(|error| {
             format!(
                 "{error}; run `cargo run --locked -p kvmctl -- enroll {}` first",
@@ -2425,6 +2422,11 @@ fn run() -> Result<(), String> {
                 selected.name
             ));
         }
+        println!(
+            "Opening explicit Wired mode on {} at {} baud; Wi-Fi session remains available.",
+            selected.name,
+            port.baud()
+        );
         return transport::run_wired_session(port, credential.fingerprint, command == "wired-test")
             .map_err(|error| error.to_string());
     }

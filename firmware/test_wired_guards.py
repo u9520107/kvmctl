@@ -50,6 +50,7 @@ assert "write_wired_frame(wired_response" in admin
 arm = transport.split("case KVMCTL_HID_BENCH_ARM:", 1)[1].split("case KVMCTL_HID_LIVE_INPUT_DISARM:", 1)[0]
 assert arm.index("atomic_load(&s_peers[slot].application_authorized)") < arm.index("hid_bench_wake_if_suspended()")
 assert "!s_peers[slot].wired || hid_bench_wake_if_suspended()" in arm
+assert "live ? !live_motion : s_peers[slot].wired && !s_live_report_pending" in transport
 assert "s_wake_requested = tud_remote_wakeup()" in block(hid, "hid_bench_wake_if_suspended")
 assert "if (!tud_hid_ready()) return true;" in block(hid, "hid_bench_service")
 

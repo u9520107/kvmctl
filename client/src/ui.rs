@@ -838,7 +838,7 @@ fn start_tray_wired_session(state: &mut UiState, board: serial::PortInfo) {
                 board.name
             ));
         }
-        Ok((port, status.identity_fingerprint))
+        Ok((port, credential.fingerprint))
     })();
     let (port, fingerprint) = match result {
         Ok(value) => value,
@@ -1179,7 +1179,7 @@ unsafe extern "system" fn window_proc(
                 cell.borrow().as_ref().map_or((false, None), |state| {
                     (
                         state.tray_session.is_some() || state.active_label.is_some(),
-                        selected_port(state).ok().map(|port| port.label),
+                        selected_port(state).ok().map(|port| port.name),
                     )
                 })
             });

@@ -37,7 +37,7 @@
 #define WIRED_FRAME_MAGIC 0x4b564d57u
 #define WIRED_MAX_PAYLOAD KVMCTL_HID_MAX_CONTROL
 #define WIRED_FRAME_OVERHEAD 10u
-#define ADMIN_RX_POLL_MS 20
+#define ADMIN_RX_POLL_MS 1
 
 typedef struct {
     const uint8_t *data;

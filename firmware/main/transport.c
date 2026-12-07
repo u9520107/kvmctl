@@ -720,7 +720,7 @@ static int accept_scripted_event_locked(int slot, const kvmctl_hid_event_t *even
                 if (live) revoke_bench_owner_locked(now, lease_log);
                 else bench_disarm_locked();
                 result = 2;
-            } else if ((live && !live_motion) || (s_peers[slot].wired && !s_live_report_pending)) {
+            } else if (live ? !live_motion : s_peers[slot].wired && !s_live_report_pending) {
                 s_live_report_pending = true;
                 s_live_report_sequence = event->sequence;
             }
