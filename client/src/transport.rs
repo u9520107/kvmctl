@@ -1485,7 +1485,7 @@ impl SessionControl {
         }
     }
 
-    fn input_fail_closed(&self) {
+    pub(crate) fn input_fail_closed(&self) {
         if let Some(input) = self.input.lock().unwrap().as_mut() {
             let _ = input.capture.set_remote(false);
             for _ in 0..256 {
@@ -2007,44 +2007,112 @@ fn run_wired_script(
 }
 
 pub(crate) fn run_wired_session(
-    mut port: crate::serial::Port,
+    port: crate::serial::Port,
     fingerprint: [u8; 32],
     scripted: bool,
 ) -> Result<()> {
-    let session_id = crate::random_id().map_err(anyhow::Error::msg)?;
-    port.wired_open(&fingerprint, &session_id)
-        .map_err(anyhow::Error::msg)?;
-    port.set_read_timeout_ms(10).map_err(anyhow::Error::msg)?;
-    let mut reader = WiredReader::new();
-    let mut control_sequence = 0;
-    let _lease_request = send_wired_event(
-        &mut port,
-        session_id,
-        0,
-        &mut control_sequence,
-        crate::hid_protocol::Event::LeaseRequest {
-            heartbeat_ack_supported: true,
-        },
-    )?;
-    let epoch = wired_wait_for_request(
-        &mut port,
-        &mut reader,
-        session_id,
-        None,
-        false,
-        Instant::now() + Duration::from_secs(5),
-    )?;
+    let control = if scripted {
+        None
+    } else {
+        Some(SessionControl::new_live(SessionMode::Cli)?)
+    };
+    run_wired_session_inner(port, fingerprint, control, scripted, |event| {
+        if matches!(event, SessionEvent::ConnectedLocal) {
+            eprintln!(
+                "Wired session ready; press configured escape shortcut to arm, then again to release."
+            );
+        }
+    })
+}
+
+pub(crate) fn run_wired_tray_session(
+    port: crate::serial::Port,
+    fingerprint: [u8; 32],
+    control: SessionControl,
+    on_event: impl FnMut(SessionEvent),
+) -> Result<()> {
+    run_wired_session_inner(port, fingerprint, Some(control), false, on_event)
+}
+
+fn run_wired_session_inner(
+    mut port: crate::serial::Port,
+    fingerprint: [u8; 32],
+    control: Option<SessionControl>,
+    scripted: bool,
+    mut on_event: impl FnMut(SessionEvent),
+) -> Result<()> {
+    on_event(SessionEvent::Connecting);
+    let session_id = match crate::random_id().map_err(anyhow::Error::msg) {
+        Ok(session_id) => session_id,
+        Err(error) => {
+            if let Some(control) = control.as_ref() {
+                control.input_fail_closed();
+            }
+            on_event(SessionEvent::Unavailable {
+                reason: error.to_string(),
+            });
+            return Err(error);
+        }
+    };
+    if let Err(error) = port
+        .wired_open(&fingerprint, &session_id)
+        .map_err(anyhow::Error::msg)
+    {
+        if let Some(control) = control.as_ref() {
+            control.input_fail_closed();
+        }
+        on_event(SessionEvent::Unavailable {
+            reason: error.to_string(),
+        });
+        return Err(error);
+    }
+    let setup = (|| -> Result<(WiredReader, u64, u32)> {
+        port.set_read_timeout_ms(10).map_err(anyhow::Error::msg)?;
+        let mut reader = WiredReader::new();
+        let mut control_sequence = 0;
+        let _lease_request = send_wired_event(
+            &mut port,
+            session_id,
+            0,
+            &mut control_sequence,
+            crate::hid_protocol::Event::LeaseRequest {
+                heartbeat_ack_supported: true,
+            },
+        )?;
+        let epoch = wired_wait_for_request(
+            &mut port,
+            &mut reader,
+            session_id,
+            None,
+            false,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        Ok((reader, control_sequence, epoch))
+    })();
+    let (mut reader, mut control_sequence, epoch) = match setup {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(control) = control.as_ref() {
+                control.input_fail_closed();
+            }
+            let _ = port.wired_close(&fingerprint, &session_id);
+            on_event(SessionEvent::Unavailable {
+                reason: error.to_string(),
+            });
+            return Err(error);
+        }
+    };
     if scripted {
         let result = run_wired_script(&mut port, fingerprint, session_id, epoch, &mut reader);
         let _ = port.wired_close(&fingerprint, &session_id);
         return result;
     }
 
-    let control = SessionControl::new_live(SessionMode::Cli)?;
+    let control = control
+        .as_ref()
+        .context("wired live input control unavailable")?;
     control.input_ready(epoch)?;
-    eprintln!(
-        "Wired session ready; press configured escape shortcut to arm, then again to release."
-    );
+    on_event(SessionEvent::ConnectedLocal);
     let mut input_sequence = INPUT_SEQUENCE_BASE;
     let mut motion_sequence = 0;
     let mut heartbeat_due = Instant::now();
@@ -2072,6 +2140,7 @@ pub(crate) fn run_wired_session(
                     } => {
                         if owner != Some(fingerprint) {
                             control.input_set_local()?;
+                            on_event(SessionEvent::InputLocalConfirmed);
                             bail!("wired lease owner changed (epoch {})", response.lease_epoch);
                         }
                         if let Some(sequence) = request_sequence {
@@ -2086,6 +2155,7 @@ pub(crate) fn run_wired_session(
                             if disarm == Some(sequence) {
                                 disarm = None;
                                 remote = false;
+                                on_event(SessionEvent::InputLocalConfirmed);
                             }
                             if heartbeat_pending.is_some_and(|(sent, _)| sent == sequence) {
                                 heartbeat_pending = None;
@@ -2106,6 +2176,7 @@ pub(crate) fn run_wired_session(
                         } else if disarm == request_sequence {
                             disarm = None;
                             remote = false;
+                            on_event(SessionEvent::InputLocalConfirmed);
                         } else {
                             bail!("wired HID error: {code}");
                         }
@@ -2138,6 +2209,7 @@ pub(crate) fn run_wired_session(
                     )?;
                     disarm = Some(sent);
                     control.input_set_local()?;
+                    on_event(SessionEvent::InputLocalConfirmed);
                     remote = false;
                     let _ = wired_wait_for_request(
                         &mut port,
@@ -2195,6 +2267,7 @@ pub(crate) fn run_wired_session(
                         disarm = Some(sent);
                     }
                     control.input_set_local()?;
+                    on_event(SessionEvent::InputLocalConfirmed);
                     remote = false;
                     if control.input_mode() == Some(SessionMode::Cli) {
                         control.cancel();
@@ -2234,6 +2307,7 @@ pub(crate) fn run_wired_session(
                             arm = None;
                             control.confirm_remote(epoch);
                             remote = true;
+                            on_event(SessionEvent::InputRemoteConfirmed);
                         }
                         crate::input_capture::InputEvent::Motion { dx, dy } => {
                             motion.0 += dx;
@@ -2277,7 +2351,16 @@ pub(crate) fn run_wired_session(
         Ok(())
     })();
     control.input_fail_closed();
-    let _ = port.wired_close(&fingerprint, &session_id);
+    let result = result.and(
+        port.wired_close(&fingerprint, &session_id)
+            .map_err(anyhow::Error::msg),
+    );
+    match &result {
+        Ok(()) => on_event(SessionEvent::Disconnected),
+        Err(error) => on_event(SessionEvent::Unavailable {
+            reason: error.to_string(),
+        }),
+    }
     result
 }
 

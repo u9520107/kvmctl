@@ -1047,6 +1047,8 @@ mod serial {
 
     const SUPPORTED_UART_ID: &str = "VID_1A86&PID_55D3";
     const SERIAL_READ_TIMEOUT_MS: u32 = 2_000;
+    const BAUD_PROBE_READ_TIMEOUT_MS: u32 = SERIAL_READ_TIMEOUT_MS;
+    const BAUD_PROBE_CANDIDATES: &[u32] = &[115_200, 460_800];
     const WIFI_QUALITY_READ_TIMEOUT_MS: u32 = 15_000;
 
     #[derive(Clone)]
@@ -1061,7 +1063,20 @@ mod serial {
         (ports.len() == 1 && ports[0].recognized).then_some(0)
     }
 
-    pub(crate) struct Port(HANDLE);
+    pub(crate) fn baud_candidates(override_value: Option<&str>) -> Result<Vec<u32>, String> {
+        match override_value {
+            Some(value) => Ok(vec![
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|baud| (57_600..=2_000_000).contains(baud))
+                    .ok_or("KVMCTL_USB_UART_BAUD must be an integer from 57600 to 2000000")?,
+            ]),
+            None => Ok(BAUD_PROBE_CANDIDATES.to_vec()),
+        }
+    }
+
+    pub(crate) struct Port(HANDLE, u32);
 
     // Port ownership moves to one signaling thread; the handle is never shared.
     unsafe impl Send for Port {}
@@ -1341,15 +1356,38 @@ mod serial {
             if !name.starts_with("COM") || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
                 return Err("invalid COM port".into());
             }
-            let baud = match std::env::var("KVMCTL_USB_UART_BAUD") {
-                Ok(value) => value
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|baud| (57_600..=2_000_000).contains(baud)),
-                Err(std::env::VarError::NotPresent) => Some(115_200),
-                Err(std::env::VarError::NotUnicode(_)) => None,
+            let override_value = match std::env::var("KVMCTL_USB_UART_BAUD") {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err("KVMCTL_USB_UART_BAUD must be valid Unicode".into());
+                }
+            };
+            let explicit = override_value.is_some();
+            let candidates = baud_candidates(override_value.as_deref())?;
+            let mut errors = Vec::new();
+            for baud in candidates {
+                match Self::open_at_baud(name, baud).and_then(|mut port| {
+                    port.probe_status()?;
+                    Ok(port)
+                }) {
+                    Ok(port) => return Ok(port),
+                    Err(error) => errors.push(format!("{baud}: {error}")),
+                }
             }
-            .ok_or("KVMCTL_USB_UART_BAUD must be an integer from 57600 to 2000000")?;
+            if explicit {
+                return Err(format!(
+                    "cannot read board status on {name} at the configured baud: {}",
+                    errors.join("; ")
+                ));
+            }
+            return Err(format!(
+                "cannot detect UART baud on {name}; tried 115200 and 460800 ({})",
+                errors.join("; ")
+            ));
+        }
+
+        fn open_at_baud(name: &str, baud: u32) -> Result<Self, String> {
             let path: Vec<u16> = OsStr::new(&format!(r"\\.\{name}"))
                 .encode_wide()
                 .chain(Some(0))
@@ -1368,7 +1406,7 @@ mod serial {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(win_error("cannot open serial port"));
             }
-            let mut port = Self(handle);
+            let mut port = Self(handle, baud);
             let mut dcb: DCB = unsafe { std::mem::zeroed() };
             dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
             if unsafe { GetCommState(handle, &mut dcb) } == 0 {
@@ -1390,6 +1428,20 @@ mod serial {
                 PurgeComm(handle, PURGE_RXCLEAR | PURGE_TXCLEAR);
             }
             Ok(port)
+        }
+
+        fn probe_status(&mut self) -> Result<(), String> {
+            self.set_read_timeout_ms(BAUD_PROBE_READ_TIMEOUT_MS)?;
+            let id = random_id()?;
+            let result = self
+                .exchange(&encode_status_request(&id))
+                .and_then(|response| decode_status_response(&response, &id).map(|_| ()));
+            let restore = self.set_read_timeout_ms(SERIAL_READ_TIMEOUT_MS);
+            result.and(restore)
+        }
+
+        pub(crate) fn baud(&self) -> u32 {
+            self.1
         }
 
         fn write_all(&mut self, mut bytes: &[u8]) -> Result<(), String> {
@@ -2213,6 +2265,11 @@ fn run_target_command(args: &[String]) -> Result<(), String> {
         let mut port = serial::Port::open(&selected.name)?;
         let status = port.status()?;
         serial::remember_board(&selected, &status.identity_fingerprint);
+        println!(
+            "Opening explicit Wired mode on {} at {} baud; Wi-Fi session remains available.",
+            selected.name,
+            port.baud()
+        );
         let credential = credentials::ClientCredential::load_existing(false).map_err(|error| {
             format!(
                 "{error}; run `cargo run --locked -p kvmctl -- enroll {}` first",
@@ -2368,11 +2425,6 @@ fn run() -> Result<(), String> {
                 selected.name
             ));
         }
-        println!(
-            "Opening explicit Wired mode on {} at {} baud; Wi-Fi session remains available.",
-            selected.name,
-            std::env::var("KVMCTL_USB_UART_BAUD").unwrap_or_else(|_| "115200".into())
-        );
         return transport::run_wired_session(port, credential.fingerprint, command == "wired-test")
             .map_err(|error| error.to_string());
     }
@@ -2740,6 +2792,7 @@ fn run() -> Result<(), String> {
             serial::remember_board(&selected, &status.identity_fingerprint);
             println!("Board: {}", selected.label);
             println!("Port: {}", selected.name);
+            println!("Baud: {}", port.baud());
             println!("Firmware: {}", status.firmware_version);
             println!(
                 "Wi-Fi: {}",
@@ -3004,6 +3057,20 @@ mod tests {
             None
         );
         assert_eq!(serial::automatic_selection(&[port(true), port(true)]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn baud_detection_candidates_preserve_override() {
+        assert_eq!(
+            serial::baud_candidates(None).unwrap(),
+            vec![115_200, 460_800]
+        );
+        assert_eq!(
+            serial::baud_candidates(Some("460800")).unwrap(),
+            vec![460_800]
+        );
+        assert!(serial::baud_candidates(Some("9600")).is_err());
     }
 
     #[cfg(windows)]
@@ -3393,6 +3460,16 @@ mod tests {
         assert!(!status.led_enabled);
         assert_eq!(status.led_brightness, 25);
         assert_eq!(status.led_rgb, [255; 3]);
+        let mut mismatched = response.clone();
+        let request_offset = mismatched
+            .windows(id.len())
+            .position(|window| window == id)
+            .unwrap();
+        mismatched[request_offset] ^= 0xff;
+        assert_eq!(
+            decode_status_response(&mismatched, &id).unwrap_err(),
+            "response request ID mismatch"
+        );
     }
 
     #[test]

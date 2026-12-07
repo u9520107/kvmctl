@@ -53,6 +53,7 @@ const TARGET_MENU_BASE: u16 = 1000;
 const DISCONNECT_MENU: u16 = 2000;
 const SETUP_MENU: u16 = 2001;
 const QUIT_MENU: u16 = 2002;
+const WIRED_MENU: u16 = 2003;
 const CBN_SELCHANGE_U16: u16 = CBN_SELCHANGE as u16;
 const CBS_DROPDOWN: u32 = 0x0002;
 const CBS_DROPDOWNLIST: u32 = 0x0003;
@@ -68,6 +69,16 @@ struct TraySession {
     control: transport::SessionControl,
     events: Receiver<TrayMessage>,
     worker: std::thread::JoinHandle<()>,
+}
+
+enum TrayCommand {
+    Wifi(targets::Target),
+    Wired,
+}
+
+enum TraySelection {
+    Wifi(targets::Target),
+    Wired(serial::PortInfo),
 }
 
 enum TrayMessage {
@@ -96,7 +107,8 @@ struct UiState {
     tray_session: Option<TraySession>,
     tray_state: TrayState,
     selected_target: Option<targets::Target>,
-    pending_target: Option<targets::Target>,
+    pending_selection: Option<TraySelection>,
+    active_label: Option<String>,
 }
 
 thread_local! {
@@ -174,13 +186,15 @@ fn target_menu_text(target: &targets::Target) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!("{}  [{short}]", target.name)
+    format!("Wi-Fi: {}  [{short}]", target.name)
 }
 
-fn show_tray_menu(window: HWND, has_disconnect: bool) -> Option<targets::Target> {
-    let Ok(saved) = targets::load() else {
-        return None;
-    };
+fn show_tray_menu(
+    window: HWND,
+    has_disconnect: bool,
+    wired_label: Option<&str>,
+) -> Option<TrayCommand> {
+    let saved = targets::load().unwrap_or_default();
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return None;
@@ -206,6 +220,18 @@ fn show_tray_menu(window: HWND, has_disconnect: bool) -> Option<targets::Target>
         }
     }
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
+    let wired_text = wide(&match wired_label {
+        Some(label) => format!("Wired: {label}"),
+        None => "Wired: select a USB board in setup".to_owned(),
+    });
+    unsafe {
+        AppendMenuW(
+            menu,
+            MF_STRING | wired_label.is_none().then_some(MF_GRAYED).unwrap_or(0),
+            WIRED_MENU as usize,
+            wired_text.as_ptr(),
+        )
+    };
     if has_disconnect {
         let text = wide("Disconnect");
         unsafe { AppendMenuW(menu, MF_STRING, DISCONNECT_MENU as usize, text.as_ptr()) };
@@ -234,7 +260,11 @@ fn show_tray_menu(window: HWND, has_disconnect: bool) -> Option<targets::Target>
     if (TARGET_MENU_BASE..DISCONNECT_MENU).contains(&command) {
         return saved
             .into_iter()
-            .nth(usize::from(command - TARGET_MENU_BASE));
+            .nth(usize::from(command - TARGET_MENU_BASE))
+            .map(TrayCommand::Wifi);
+    }
+    if command == WIRED_MENU {
+        return Some(TrayCommand::Wired);
     }
     if command != 0 {
         unsafe { SendMessageW(window, WM_COMMAND, WPARAM::from(command), 0) };
@@ -436,9 +466,9 @@ fn set_led_fields(state: &UiState, status: &Status) {
     );
 }
 
-fn status_text(board: &str, status: &Status) -> String {
+fn status_text(board: &str, baud: u32, status: &Status) -> String {
     format!(
-        "{board}  |  Firmware: {}\r\nWi-Fi: {}    RGB: {}{} at {}% #{:02X}{:02X}{:02X}\r\nDevice identity: {}\r\nTLS pin: {}",
+        "{board}  |  UART: {baud} baud\r\nFirmware: {}\r\nWi-Fi: {}    RGB: {}{} at {}% #{:02X}{:02X}{:02X}\r\nDevice identity: {}\r\nTLS pin: {}",
         status.firmware_version,
         wifi_name(status.wifi_state),
         if status.led_supported {
@@ -465,7 +495,7 @@ fn refresh(state: &mut UiState) {
         let status = port.status()?;
         remember_board(state, &board, &status.identity_fingerprint);
         set_led_fields(state, &status);
-        Ok(status_text(&board.label, &status))
+        Ok(status_text(&board.label, port.baud(), &status))
     })();
     match result {
         Ok(value) => set_text(state.summary, &value),
@@ -497,7 +527,7 @@ fn save_wifi(state: &mut UiState) {
         set_led_fields(state, &status);
         Ok(format!(
             "Wi-Fi settings stored.\r\n{}",
-            status_text(&board.label, &status)
+            status_text(&board.label, port.baud(), &status)
         ))
     })();
     match result {
@@ -526,7 +556,7 @@ fn save_led(state: &mut UiState) {
         let status = port.status()?;
         remember_board(state, &board, &status.identity_fingerprint);
         set_led_fields(state, &status);
-        Ok(status_text(&board.label, &status))
+        Ok(status_text(&board.label, port.baud(), &status))
     })();
     match result {
         Ok(value) => set_text(state.summary, &value),
@@ -666,10 +696,12 @@ fn rescan(state: &mut UiState) {
 }
 
 fn selected_target_name(state: &UiState) -> Option<&str> {
-    state
-        .selected_target
-        .as_ref()
-        .map(|target| target.name.as_str())
+    state.active_label.as_deref().or_else(|| {
+        state
+            .selected_target
+            .as_ref()
+            .map(|target| target.name.as_str())
+    })
 }
 
 fn set_tray_state(state: &mut UiState, tray_state: TrayState) {
@@ -677,12 +709,19 @@ fn set_tray_state(state: &mut UiState, tray_state: TrayState) {
     update_tray(&state.tray, tray_state, selected_target_name(state));
 }
 
-fn start_tray_session(state: &mut UiState, selection: targets::Target) {
+fn start_tray_selection(state: &mut UiState, selection: TraySelection) {
     if state.tray_session.is_some() {
-        state.pending_target = Some(selection);
+        state.pending_selection = Some(selection);
         disconnect_tray_session(state, true);
         return;
     }
+    match selection {
+        TraySelection::Wifi(target) => start_tray_wifi_session(state, target),
+        TraySelection::Wired(board) => start_tray_wired_session(state, board),
+    }
+}
+
+fn start_tray_wifi_session(state: &mut UiState, selection: targets::Target) {
     set_tray_state(state, TrayState::Starting);
     let target = match targets::load().and_then(|saved| selection.resolve_selection(saved)) {
         Ok(target) => target,
@@ -693,6 +732,7 @@ fn start_tray_session(state: &mut UiState, selection: targets::Target) {
         }
     };
     state.selected_target = Some(target.clone());
+    state.active_label = Some(target.name.clone());
     set_tray_state(state, TrayState::Starting);
     let credential = match credentials::ClientCredential::load_existing(false) {
         Ok(credential) if credential.fingerprint == target.client_fingerprint => credential,
@@ -783,9 +823,92 @@ fn start_tray_session(state: &mut UiState, selection: targets::Target) {
     unsafe { SetTimer(state.window, SESSION_TIMER, 100, None) };
 }
 
+fn start_tray_wired_session(state: &mut UiState, board: serial::PortInfo) {
+    state.selected_target = None;
+    state.active_label = Some(format!("Wired: {}", board.name));
+    set_tray_state(state, TrayState::Starting);
+    let result: Result<_, String> = (|| {
+        let mut port = open_board(state, &board)?;
+        let status = port.status()?;
+        serial::remember_board(&board, &status.identity_fingerprint);
+        let credential = credentials::ClientCredential::load_existing(false)?;
+        if !port.list_clients()?.contains(&credential.fingerprint) {
+            return Err(format!(
+                "this Windows user is not enrolled on the board; run `cargo run --locked -p kvmctl -- enroll {}` first",
+                board.name
+            ));
+        }
+        Ok((port, status.identity_fingerprint))
+    })();
+    let (port, fingerprint) = match result {
+        Ok(value) => value,
+        Err(error) => {
+            state.active_label = None;
+            set_tray_state(state, TrayState::Unavailable);
+            tray_notice(&state.tray, "kvmctl unavailable", &error);
+            return;
+        }
+    };
+    let baud = port.baud();
+    let label = format!("Wired: {} @ {baud} baud", board.name);
+    state.active_label = Some(label.clone());
+    let control = match transport::SessionControl::new_live(transport::SessionMode::Tray) {
+        Ok(control) => control,
+        Err(error) => {
+            state.active_label = None;
+            set_tray_state(state, TrayState::Unavailable);
+            tray_notice(&state.tray, "kvmctl unavailable", &error.to_string());
+            return;
+        }
+    };
+    let worker_control = control.clone();
+    let (sender, events) = mpsc::channel();
+    let worker = match std::thread::Builder::new()
+        .name("wired-session".into())
+        .spawn(move || {
+            let event_sender = sender.clone();
+            let result = transport::run_wired_tray_session(
+                port,
+                fingerprint,
+                worker_control,
+                move |event| {
+                    let _ = event_sender.send(TrayMessage::Event(event));
+                },
+            )
+            .map_err(|error| error.to_string());
+            let _ = sender.send(TrayMessage::Finished(result));
+        }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            control.input_fail_closed();
+            state.active_label = None;
+            set_tray_state(state, TrayState::Unavailable);
+            tray_notice(
+                &state.tray,
+                "kvmctl unavailable",
+                &format!("Cannot start wired session worker: {error}"),
+            );
+            return;
+        }
+    };
+    state.tray_session = Some(TraySession {
+        target: label.clone(),
+        control,
+        events,
+        worker,
+    });
+    set_tray_state(state, TrayState::Connecting);
+    tray_notice(
+        &state.tray,
+        "kvmctl wired connecting",
+        &format!("{label}; input remains local."),
+    );
+    unsafe { SetTimer(state.window, SESSION_TIMER, 100, None) };
+}
+
 fn disconnect_tray_session(state: &mut UiState, preserve_pending_target: bool) {
     if !preserve_pending_target {
-        state.pending_target = None;
+        state.pending_selection = None;
     }
     if let Some(session) = &state.tray_session {
         session.control.cancel();
@@ -797,6 +920,7 @@ fn disconnect_tray_session(state: &mut UiState, preserve_pending_target: bool) {
     }
     if state.tray_session.is_none() {
         state.selected_target = None;
+        state.active_label = None;
         set_tray_state(state, TrayState::NoTarget);
     }
 }
@@ -941,7 +1065,7 @@ fn apply_session_event(
             tray_notice(&state.tray, "kvmctl", &message);
         }
         transport::SessionEvent::Disconnected => {
-            if state.selected_target.is_none() {
+            if state.tray_session.is_none() {
                 set_tray_state(state, TrayState::NoTarget);
             }
         }
@@ -980,15 +1104,16 @@ fn poll_session(
             let _ = session.worker.join();
         }
         unsafe { KillTimer(state.window, SESSION_TIMER) };
-        let pending_target = state.pending_target.take();
+        let pending_selection = state.pending_selection.take();
         state.selected_target = None;
+        state.active_label = None;
         set_tray_state(state, TrayState::NoTarget);
-        match (result, pending_target) {
+        match (result, pending_selection) {
             (Err(error), _) => {
                 set_tray_state(state, TrayState::Unavailable);
                 tray_notice(&state.tray, "kvmctl unavailable", &error);
             }
-            (Ok(()), Some(target)) => start_tray_session(state, target),
+            (Ok(()), Some(selection)) => start_tray_selection(state, selection),
             (Ok(()), None) => {}
         }
     }
@@ -1050,15 +1175,30 @@ unsafe extern "system" fn window_proc(
     }
     if message == TRAY_MESSAGE {
         if lparam as u32 == WM_RBUTTONUP || lparam as u32 == WM_LBUTTONUP {
-            let has_disconnect = STATE.with(|cell| {
-                cell.borrow().as_ref().is_some_and(|state| {
-                    state.tray_session.is_some() || state.selected_target.is_some()
+            let (has_disconnect, wired_label) = STATE.with(|cell| {
+                cell.borrow().as_ref().map_or((false, None), |state| {
+                    (
+                        state.tray_session.is_some() || state.active_label.is_some(),
+                        selected_port(state).ok().map(|port| port.label),
+                    )
                 })
             });
-            if let Some(target) = show_tray_menu(window, has_disconnect) {
+            if let Some(command) = show_tray_menu(window, has_disconnect, wired_label.as_deref()) {
                 STATE.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
-                        start_tray_session(state, target);
+                        match command {
+                            TrayCommand::Wifi(target) => {
+                                start_tray_selection(state, TraySelection::Wifi(target))
+                            }
+                            TrayCommand::Wired => match selected_port(state) {
+                                Ok(board) => {
+                                    start_tray_selection(state, TraySelection::Wired(board))
+                                }
+                                Err(error) => {
+                                    tray_notice(&state.tray, "kvmctl unavailable", &error)
+                                }
+                            },
+                        }
                     }
                 });
             }
@@ -1447,7 +1587,8 @@ fn create_controls(instance: HINSTANCE, window: HWND) -> Result<UiState, String>
         tray_session: None,
         tray_state: TrayState::NoTarget,
         selected_target: None,
-        pending_target: None,
+        pending_selection: None,
+        active_label: None,
     };
     if let Err(error) = refresh_input_settings(&state) {
         set_text(
