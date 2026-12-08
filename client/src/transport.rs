@@ -2154,10 +2154,12 @@ fn run_wired_session_inner(
                             if report == Some(sequence) {
                                 report = None;
                             }
-                            if disarm == Some(sequence) {
+                            if disarm.is_some_and(|(sent, _)| sent == sequence) {
+                                // Firmware may discard an in-flight report during
+                                // disarm and acknowledge only the all-up cleanup.
                                 disarm = None;
-                                remote = false;
-                                on_event(SessionEvent::InputLocalConfirmed);
+                                report = None;
+                                arm = None;
                             }
                             if heartbeat_pending.is_some_and(|(sent, _)| sent == sequence) {
                                 heartbeat_pending = None;
@@ -2173,12 +2175,15 @@ fn run_wired_session_inner(
                     } => {
                         if arm.is_some_and(|(sent, _, _)| Some(sent) == request_sequence) {
                             arm = None;
-                        } else if report == request_sequence {
+                            if disarm.is_none() {
+                                on_event(SessionEvent::Notice(format!(
+                                    "Wired input arm rejected: {code}"
+                                )));
+                            }
+                        } else if report.is_some_and(|sent| Some(sent) == request_sequence) {
                             bail!("wired HID report rejected: {code}");
-                        } else if disarm == request_sequence {
-                            disarm = None;
-                            remote = false;
-                            on_event(SessionEvent::InputLocalConfirmed);
+                        } else if disarm.is_some_and(|(sent, _)| Some(sent) == request_sequence) {
+                            bail!("wired input disarm rejected: {code}");
                         } else {
                             bail!("wired HID error: {code}");
                         }
@@ -2201,7 +2206,10 @@ fn run_wired_session_inner(
             }
 
             if control.is_cancelled() {
-                if remote || arm.is_some() {
+                if disarm.is_none() && (remote || arm.is_some()) {
+                    if control.input_set_local()? {
+                        on_event(SessionEvent::InputLocalConfirmed);
+                    }
                     let sent = send_wired_event(
                         &mut port,
                         session_id,
@@ -2209,17 +2217,16 @@ fn run_wired_session_inner(
                         &mut control_sequence,
                         crate::hid_protocol::Event::LiveInputDisarm,
                     )?;
-                    disarm = Some(sent);
-                    control.input_set_local()?;
-                    on_event(SessionEvent::InputLocalConfirmed);
-                    remote = false;
+                    disarm = Some((sent, Instant::now() + Duration::from_secs(2)));
+                }
+                if let Some((sent, deadline)) = disarm {
                     let _ = wired_wait_for_request(
                         &mut port,
                         &mut reader,
                         session_id,
                         Some(sent),
                         false,
-                        Instant::now() + Duration::from_secs(2),
+                        deadline,
                     );
                 }
                 let _sent = send_wired_event(
@@ -2240,6 +2247,9 @@ fn run_wired_session_inner(
                 break;
             }
             let now = Instant::now();
+            if disarm.is_some_and(|(_, deadline)| now >= deadline) {
+                bail!("wired input disarm completion timed out");
+            }
             if heartbeat_pending
                 .is_some_and(|(_, sent)| now.duration_since(sent) >= HEARTBEAT_INTERVAL)
             {
@@ -2257,20 +2267,20 @@ fn run_wired_session_inner(
                 heartbeat_due = now + HEARTBEAT_INTERVAL;
             }
             if control.take_escape() {
-                if remote || arm.is_some() || disarm.is_some() {
-                    if disarm.is_none() {
-                        let sent = send_wired_event(
-                            &mut port,
-                            session_id,
-                            epoch,
-                            &mut control_sequence,
-                            crate::hid_protocol::Event::LiveInputDisarm,
-                        )?;
-                        disarm = Some(sent);
+                if disarm.is_none() && (remote || arm.is_some()) {
+                    if control.input_set_local()? {
+                        on_event(SessionEvent::InputLocalConfirmed);
                     }
-                    control.input_set_local()?;
-                    on_event(SessionEvent::InputLocalConfirmed);
                     remote = false;
+                    motion = (0, 0);
+                    let sent = send_wired_event(
+                        &mut port,
+                        session_id,
+                        epoch,
+                        &mut control_sequence,
+                        crate::hid_protocol::Event::LiveInputDisarm,
+                    )?;
+                    disarm = Some((sent, Instant::now() + Duration::from_secs(5)));
                     if control.input_mode() == Some(SessionMode::Cli) {
                         control.cancel();
                     }
@@ -2289,13 +2299,15 @@ fn run_wired_session_inner(
                 arm = Some((sent, false, false));
                 rearm = false;
             }
-            if let Some((attempt, acknowledged, handoff_requested)) = arm.as_mut() {
-                if *acknowledged && !*handoff_requested {
-                    control.request_remote(*attempt)?;
-                    *handoff_requested = true;
-                }
+            if let Some((attempt, acknowledged, handoff_requested)) = arm.as_mut()
+                && disarm.is_none()
+                && *acknowledged
+                && !*handoff_requested
+            {
+                control.request_remote(*attempt)?;
+                *handoff_requested = true;
             }
-            if arm.is_some() || remote {
+            if disarm.is_none() && (arm.is_some() || remote) {
                 for _ in 0..8 {
                     // Do not dequeue state changes while the firmware is still
                     // applying the previous report; those events must survive

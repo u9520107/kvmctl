@@ -313,7 +313,8 @@ static bool submit_report(const bench_report_t *report)
 
 bool hid_bench_service(bool *detached)
 {
-    if (!tud_suspended()) s_wake_requested = false;
+    bool suspended = tud_suspended();
+    if (!suspended) s_wake_requested = false;
     *detached = atomic_exchange(&s_detached, false) || !tud_mounted();
     if (*detached) {
         s_sent_keys = false;
@@ -327,6 +328,13 @@ bool hid_bench_service(bool *detached)
         return true;
     }
     uint64_t now = now_ms();
+    if (s_releasing && suspended && !s_cleanup_failed) {
+        // A suspended host cannot receive neutral reports. Keep cleanup pending
+        // and give it its normal timeout once the host resumes.
+        s_cleanup_deadline_ms = now + CLEANUP_DEADLINE_MS;
+        s_transfer_deadline_ms = now + TRANSFER_TIMEOUT_MS;
+        return true;
+    }
     int transfer = atomic_load(&s_transfer);
     if (transfer == TRANSFER_PENDING) {
         if (now < s_transfer_deadline_ms) return true;

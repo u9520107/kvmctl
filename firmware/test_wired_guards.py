@@ -60,4 +60,11 @@ assert "wired_open" in client
 assert "wired_close" in client
 assert "input_fail_closed" in client
 
+# Firmware can drop the last report's credit when a disarm races USB completion.
+assert "s_live_report_pending = false;" in block(transport, "bench_disarm_locked")
+live = block(client, "fn run_wired_session_inner")
+disarm_ack = live.split("if disarm.is_some_and(|(sent, _)| sent == sequence) {", 1)[1].split("}", 1)[0]
+assert all(f"{pending} = None;" in disarm_ack for pending in ("disarm", "report", "arm"))
+assert "if disarm.is_none() && (arm.is_some() || remote) {" in live
+
 print("direct wired framing, sequencing, watchdog, and cleanup guards passed")

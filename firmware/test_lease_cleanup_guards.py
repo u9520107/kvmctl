@@ -32,6 +32,12 @@ assert "s_transfer_deadline_ms" in service
 assert "s_cleanup_deadline_ms" in service
 assert "s_cleanup_failed = true" in service
 assert "CLEANUP_RETRIES" in service
+pause = "if (s_releasing && suspended && !s_cleanup_failed) {"
+assert service.index("if (*detached)") < service.index(pause) < service.index("if (transfer == TRANSFER_PENDING)")
+paused = service.split(pause, 1)[1].split("}", 1)[0]
+assert "s_cleanup_deadline_ms = now + CLEANUP_DEADLINE_MS;" in paused
+assert "s_transfer_deadline_ms = now + TRANSFER_TIMEOUT_MS;" in paused
+assert "return true;" in paused
 failed_recovery = service[service.index("if (failed)"):service.index("if (!failed && s_releasing)")]
 assert failed_recovery.count("return false;") == 1
 assert "hid_bench_cleanup_complete" in hid
